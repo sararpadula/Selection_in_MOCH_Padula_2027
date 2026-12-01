@@ -1,0 +1,1321 @@
+---
+title: "Build the spatial memory score"
+author: "Sara Padula"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+This RMD checks allele direction, applies the sex-aware scoring rules, and builds the original background panels.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, error = FALSE)
+Sys.setenv(OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1",
+           CHICKADEE_RSCRIPT = file.path(R.home("bin"),
+             if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"))
+python <- Sys.getenv("PYTHON", "python")
+
+#Run each Python chunk on its own so the large genotype arrays can be freed between steps
+knitr::knit_engines$set(python = function(options) {
+  script <- tempfile(fileext = ".py")
+  log <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(script, log)))
+  writeLines(options$code, script, useBytes = TRUE)
+  status <- system2(python, shQuote(script), stdout = log, stderr = log)
+  output <- readLines(log, warn = FALSE, encoding = "UTF-8")
+  if (status != 0L) stop(paste(output, collapse = "\n"), call. = FALSE)
+  knitr::engine_output(options, options$code, output)
+})
+```
+
+## Load libraries and make the output folders
+
+```{r output-folders}
+# Keep all generated files in results so the original genotypes stay in data
+local({
+  dirs <- c("core/inputs", "core/tables", "core/figures", "kinship", "winter",
+            "trends_and_elevation", "drift_and_snow", "parentage", "snp_frequency",
+            "sensitivity", "relatedness", "go", "figures")
+  for (dir in dirs) dir.create(file.path("results", dir), recursive = TRUE, showWarnings = FALSE)
+  file.copy("data/genotypes/background_calls_and_depth.npz",
+            "results/core/inputs/neutral_genotype_cache.npz", overwrite = TRUE)
+})
+```
+
+## Which allele did we score?
+
+The discovery GWAS estimated effects on the number of spatial memory errors. Before reversing the signs so that higher scores represent fewer errors, we checked which allele the discovery dosages counted against independently extracted genotypes, GWAS allele frequencies, and dosage–phenotype correlations. Effect allele alignment is what makes the dosage and its weight refer to the same allele ([Semenov et al., 2024](https://doi.org/10.1016/j.cub.2024.03.058) and [Collister et al., 2022](https://doi.org/10.3389/fgene.2022.818574)).
+
+```{python allele-direction}
+# Check which allele the GWAS counted before reversing the coefficients for memory errors
+from pathlib import Path
+import os, json, re
+import numpy as np
+import pandas as pd
+
+P = Path("data")
+O = Path("results/core")
+T = O / "tables"
+T.mkdir(parents=True, exist_ok=True)
+ph = pd.read_csv(P / "gwas/discovery_phenotype_and_dosages.tsv", sep="\t")
+w = pd.read_csv(P / "gwas/weights.csv")
+bk = (
+    pd.read_excel(P / "gwas/allele_direction_workbook.xlsx")
+    .drop_duplicates("chr.pos")
+    .set_index("chr.pos")
+)
+pos = pd.read_csv(P / "gwas/discovery_sites.tsv", sep="\t", header=None)
+pos = pos[0] + "." + pos[1].astype(str)
+G = pd.read_csv(P / "gwas/discovery_dosages.tsv", sep="\t", header=None).iloc[:, 1:]
+G.columns = pos
+names = Path(P / "gwas/discovery_sample_ids.txt").read_text().splitlines()
+names = [re.sub(r"_L\d+$", "", Path(x).name.split("_sorted")[0]) for x in names]
+G.index = names
+G = G.replace(-1, np.nan)
+phkey = ph.id.str.replace(r"_L\d+$", "", regex=True)
+assert set(phkey).issubset(G.index), set(phkey) - set(G.index)
+G = G.reindex(phkey)
+out = []
+corr = []
+for r in w.itertuples():
+    x = pd.to_numeric(ph[r.snp], errors="coerce").replace(-1, np.nan)
+    y = pd.to_numeric(ph["total.n.errors"], errors="coerce")
+    v = x.notna() & y.notna()
+    rr = x.corr(y)
+    af = x.mean() / 2
+    xx = x.to_numpy()
+    gg = G.loc[:, r.snp].to_numpy()
+    joint = np.isfinite(xx) & np.isfinite(gg)
+    matched = np.isclose(xx[joint], gg[joint]).mean()
+    refmatch = np.isclose(xx[joint], 2 - gg[joint]).mean()
+    out.append(
+        dict(
+            snp=r.snp,
+            n=int(v.sum()),
+            r_ALT_errors=rr,
+            workbook_r=bk.at[r.snp, "r2"],
+            GEMMA_error_beta=r.gemma_error_beta,
+            GEMMA_AF=r.gemma_allele1_frequency,
+            observed_ALT_AF=af,
+            raw_012_dosage_agreement=matched,
+            raw_012_REF_agreement=refmatch,
+            historical_reversed=r.effect_allele == "common",
+            beta_correlation_same_sign=rr * r.gemma_error_beta > 0,
+            verified_PGS_ALT_weight=-r.gemma_error_beta,
+        )
+    )
+out = pd.DataFrame(out)
+out.to_csv(T / "00_GWAS_phenotype_direction_verification.csv", index=False)
+assert np.max(abs(out.r_ALT_errors - out.workbook_r)) < 1e-10
+assert out.beta_correlation_same_sign.all()
+assert np.max(abs(out.GEMMA_AF - out.observed_ALT_AF)) <= 0.000501
+assert (out.raw_012_dosage_agreement > out.raw_012_REF_agreement).all()
+alleles = {}
+with (P / "genotypes/focal_capture_calls.vcf").open() as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        v = line.split("\t", 5)
+        alleles[v[0] + "." + v[1]] = (v[3], v[4])
+key = w[["snp", "gemma_allele1", "gemma_allele1_frequency", "gemma_error_beta"]].copy()
+key["REF"] = key.snp.map(lambda s: alleles[s][0])
+key["ALT"] = key.snp.map(lambda s: alleles[s][1])
+key["counted_allele"] = "ALT"
+key["PGS_ALT_weight"] = -key.gemma_error_beta
+key["verified_better_memory_allele"] = np.where(key.PGS_ALT_weight > 0, key.ALT, key.REF)
+key = key.merge(
+    out[["snp", "r_ALT_errors", "raw_012_dosage_agreement", "raw_012_REF_agreement"]],
+    on="snp",
+    validate="one_to_one",
+)
+key.to_csv(T / "00c_verified_nucleotide_and_PGS_allele_key.csv", index=False)
+for cl, m in [
+    ("Autosomal", ~w.snp.str.startswith("ChrZ")),
+    ("ChrZ", w.snp.str.startswith("ChrZ")),
+    ("Combined", np.ones(len(w), bool)),
+]:
+    for coding in ["ALT", "historical"]:
+        X = ph[w.snp].replace(-1, np.nan).to_numpy(float)
+        X = np.where(np.isnan(X), np.nanmean(X, axis=0), X)
+        if coding == "historical":
+            X = np.where(w.effect_allele.to_numpy()[None, :] == "common", 2 - X, X)
+        score = X[:, m] @ (-w.gemma_error_beta.to_numpy()[m])
+        r = np.corrcoef(score, ph["total.n.errors"])[0, 1]
+        corr.append(
+            dict(
+                chromosome_class=cl,
+                coding=coding,
+                n=len(ph),
+                r_score_errors=r,
+                note="Same discovery samples; direction verification, not independent predictive validation",
+            )
+        )
+pd.DataFrame(corr).to_csv(T / "00b_PGS_phenotype_correlations.csv", index=False)
+(O / "allele_direction_verified.json").write_text(
+    json.dumps(
+        {
+            "n_SNPs": len(out),
+            "n_phenotyped_birds": len(ph),
+            "all_signed_correlations_reproduced": True,
+            "all_beta_signs_agree": True,
+            "all_reported_frequencies_match_ALT_to_rounding": True,
+            "all_raw_012_closest_orientation_ALT": True,
+            "variant_call_version_differences": True,
+            "mean_raw_012_concordance": float(out.raw_012_dosage_agreement.mean()),
+            "minimum_raw_012_concordance": float(out.raw_012_dosage_agreement.min()),
+            "score_definition": "sum(-GEMMA_error_beta * ALT_dosage)",
+            "historical_extra_reversals": int(out.historical_reversed.sum()),
+        },
+        indent=2,
+    )
+)
+print("Verified ALT dosage and phenotype direction at all", len(out), "SNPs.", flush=True)
+```
+
+We matched genotype columns to sampling records within sequencing source and used band identity, where available, to reconcile repeated records. When more than one record represented a bird in the same elevation, life stage, and year, we retained the record with the most called candidate genotypes. Checking sample identity and call completeness before analysis follows empirical work on genotyping quality control ([Laurie et al., 2010](https://pmc.ncbi.nlm.nih.gov/articles/PMC3061487/)).
+
+```{python match-genotype-ids}
+#Match capture genotypes to their sample records before bringing in the whole-genome calls
+from pathlib import Path
+import os, re, gzip, json, sys, time
+import numpy as np
+import pandas as pd
+
+sys.stdout.reconfigure(encoding="utf-8")
+P = Path("data")
+O = Path("results/core")
+for s in ["inputs", "tables", "figures"]:
+    (O / s).mkdir(parents=True, exist_ok=True)
+meta = pd.read_csv(P / "metadata/genotype_records.csv", dtype=str)
+key = pd.read_csv(P / "matching/original_pairs.csv.gz")
+target_sites = set(key.focal_snp_id)
+neutral_sites = set(key.neutral_snp_id)
+current = pd.read_csv(
+    P / "matching/original_sample_reference.csv", dtype={"genotype_id": str}
+)
+current_ids = set(current.genotype_id)
+
+
+def sample_map(sample, source):
+    base = Path(sample).name
+    if source == "capture":
+        mm = re.search(r"(?:Chickadee_)?sample(\d+)", base, re.I)
+        raw = mm.group(1) if mm else None
+        q = (
+            meta[(meta.Sample_type == "Sequence.capture") & (meta.ID_top == raw)]
+            if raw
+            else meta.iloc[:0]
+        )
+    else:
+        raw = base.split("_sorted")[0].replace(".bam", "")
+        q = meta[
+            (meta.Sample_type == "Full.genome")
+            & (
+                (meta.ID_top == raw)
+                | (meta.ID_top == raw.split("_S")[0])
+                | (meta.ID_side == raw.split("_S")[0])
+            )
+        ]
+    sides = q.ID_side.dropna().unique()
+    if len(sides) > 1:
+        raise ValueError(("ambiguous sample mapping", sample, sides))
+    gid = sides[0] if len(sides) == 1 else ""
+    sexes = q.Sex.dropna().str.upper().unique()
+    if len(sexes) > 1:
+        raise ValueError(("sex conflict in source metadata", gid, sexes))
+    return dict(
+        raw_sample=sample,
+        source=source,
+        source_sample_id=raw,
+        genotype_id=gid,
+        recorded_sex=sexes[0] if len(sexes) == 1 else "",
+        in_current_analysis=gid in current_ids,
+    )
+
+
+GT = {
+    "0/0": 0,
+    "0|0": 0,
+    "0/1": 1,
+    "1/0": 1,
+    "0|1": 1,
+    "1|0": 1,
+    "1/1": 2,
+    "1|1": 2,
+    "0": 0,
+    "1": 2,
+}
+
+
+def parse_vcf(path, kind, retain=None, depth=False):
+    op = gzip.open if str(path).endswith(".gz") else open
+    rows = []
+    sites = []
+    refs = []
+    alts = []
+    samples = None
+    dpz = []
+    dpa = []
+    depthzsite = []
+    depthasite = []
+    formats = {}
+    n_scanned = 0
+    t0 = time.time()
+    with op(path, "rt") as f:
+        for ln in f:
+            if ln.startswith("##"):
+                continue
+            z = ln.rstrip("\n").split("\t")
+            if ln.startswith("#CHROM"):
+                samples = z[9:]
+                continue
+            site = z[0] + ":" + z[1]
+            n_scanned += 1
+            if retain is not None and site not in retain:
+                continue
+            fmt = z[8].split(":")
+            formats[z[8]] = formats.get(z[8], 0) + 1
+            assert fmt[0] == "GT", fmt
+            fields = z[9:]
+            gt = [x.split(":", 1)[0] for x in fields]
+            dosage = np.fromiter(
+                (GT.get(x, -1) for x in gt), dtype=np.int8, count=len(fields)
+            )
+            rows.append(dosage)
+            sites.append(site)
+            refs.append(z[3])
+            alts.append(z[4])
+            isz = z[0].startswith("ChrZ")
+            if depth and (isz or len(rows) % 15 == 0):
+                j = fmt.index("DP") if "DP" in fmt else None
+                if j is not None:
+                    vals = []
+                    for x in fields:
+                        parts = x.split(":", j + 1)
+                        v = parts[j] if len(parts) > j else "."
+                        vals.append(int(v) if v.isdigit() else 0)
+                    dp = np.asarray(vals, dtype=np.uint16)
+                    if isz:
+                        dpz.append(dp)
+                        depthzsite.append(site)
+                    else:
+                        dpa.append(dp)
+                        depthasite.append(site)
+            if len(rows) % 10000 == 0:
+                print(
+                    kind,
+                    len(rows),
+                    "retained sites;",
+                    round(time.time() - t0, 1),
+                    "sec",
+                    flush=True,
+                )
+    assert samples is not None
+    print(
+        kind,
+        "complete",
+        len(rows),
+        "sites",
+        len(samples),
+        "samples",
+        round(time.time() - t0, 1),
+        "sec",
+        flush=True,
+    )
+    cache = dict(
+        dosage=np.stack(rows),
+        sites=np.asarray(sites),
+        refs=np.asarray(refs),
+        alts=np.asarray(alts),
+        samples=np.asarray(samples),
+    )
+    if depth:
+        cache.update(
+            dpz=np.stack(dpz),
+            dpa=np.stack(dpa),
+            depthzsite=np.asarray(depthzsite),
+            depthasite=np.asarray(depthasite),
+        )
+    return cache, formats
+
+
+cachepath = O / "inputs/neutral_genotype_cache.npz"
+#read the archived matrix of background calls and read depths
+nc = dict(np.load(cachepath))
+tc, fmt = parse_vcf(P / "genotypes/focal_capture_calls.vcf", "focal_capture", target_sites)
+np.savez_compressed(O / "inputs/focal_capture_cache.npz", **tc)
+mapping = pd.DataFrame([sample_map(x, "capture") for x in nc["samples"]])
+mapping["column_index"] = np.arange(len(mapping))
+mapping.to_csv(O / "tables/00_capture_sample_mapping.csv", index=False)
+fmap = pd.DataFrame([sample_map(x, "capture") for x in tc["samples"]])
+fmap["column_index"] = np.arange(len(fmap))
+fmap.to_csv(O / "tables/00_focal_capture_sample_mapping.csv", index=False)
+known = mapping.recorded_sex.values
+Z = np.char.startswith(nc["sites"].astype(str), "ChrZ")
+G = nc["dosage"]
+# Heterozygosity and coverage across matched background Z sites, not the 12 PGS loci
+site = pd.DataFrame({"snp_id": nc["sites"], "is_Z": Z})
+for sex in ["F", "M"]:
+    a = G[:, known == sex]
+    site[f"n_{sex}"] = (a >= 0).sum(axis=1)
+    site[f"het_{sex}"] = (a == 1).sum(axis=1) / np.maximum((a >= 0).sum(axis=1), 1)
+site.to_csv(O / "tables/01_background_site_heterozygosity_by_recorded_sex.csv", index=False)
+summary = mapping.copy()
+for lab, mask in [("Z", Z), ("autosomal", ~Z)]:
+    a = G[mask]
+    summary[f"n_{lab}_called"] = (a >= 0).sum(axis=0)
+    summary[f"{lab}_heterozygosity"] = (a == 1).sum(axis=0) / np.maximum(
+        (a >= 0).sum(axis=0), 1
+    )
+for lab in ["z", "a"]:
+    a = nc["dp" + lab].astype(float)
+    a[a == 0] = np.nan
+    summary[f"median_depth_{lab}"] = np.nanmedian(a, axis=0)
+summary["Z_A_depth_ratio"] = summary.median_depth_z / summary.median_depth_a
+summary.to_csv(O / "tables/02_background_genetic_sex_metrics.csv", index=False)
+#Audit raw ALT counts against both the processed calls and GEMMA labels. The labels may be inconsistent with the numerical input 
+calls = pd.read_csv(P / "genotypes/focal_dosages_and_annotations.csv", dtype={"ID": str})
+weights = pd.read_csv(P / "gwas/weights.csv")
+wc = weights.set_index("snp")
+siteix = {s: i for i, s in enumerate(tc["sites"])}
+legacy = calls.pivot(index="ID", columns="snp", values="minor_dosage")
+audit = []
+targetlong = []
+for row in fmap.itertuples():
+    if not row.genotype_id or row.genotype_id not in legacy.index:
+        continue
+    for s in weights.snp:
+        chrom, pos = s.rsplit(".", 1)
+        sid = chrom + ":" + pos
+        i = siteix[sid]
+        raw = int(tc["dosage"][i, row.column_index])
+        ref = tc["refs"][i]
+        alt = tc["alts"][i]
+        old = legacy.at[row.genotype_id, s]
+        old = -1 if pd.isna(old) else int(old)
+        ea = wc.at[s, "gemma_allele1"]
+        effect = raw if ea == alt else (2 - raw if raw >= 0 else -1) if ea == ref else -2
+        targetlong.append(
+            dict(
+                genotype_id=row.genotype_id,
+                source="capture",
+                snp=s,
+                chromosome=chrom,
+                position=int(pos),
+                REF=ref,
+                ALT=alt,
+                raw_alt_dosage=raw,
+                old_minor_dosage=old,
+                literal_label_dosage=effect,
+                gemma_allele1=ea,
+                recorded_sex=row.recorded_sex,
+            )
+        )
+td = pd.DataFrame(targetlong)
+td.to_csv(O / "tables/03_raw_capture_focal_calls.csv", index=False)
+for s, g in td.groupby("snp"):
+    good = g[(g.old_minor_dosage >= 0) & (g.raw_alt_dosage >= 0)]
+    audit.append(
+        dict(
+            snp=s,
+            n=len(good),
+            old_matches_ALT=(good.old_minor_dosage == good.raw_alt_dosage).mean(),
+            old_matches_REF=(good.old_minor_dosage == 2 - good.raw_alt_dosage).mean(),
+            n_literal_label_unmatched=(g.literal_label_dosage == -2).sum(),
+        )
+    )
+pd.DataFrame(audit).to_csv(O / "tables/04_focal_allele_orientation_audit.csv", index=False)
+print(
+    summary.groupby("recorded_sex")[
+        ["Z_heterozygosity", "autosomal_heterozygosity", "Z_A_depth_ratio"]
+    ]
+    .agg(["min", "median", "max"])
+    .to_string()
+)
+print("Neutral Z site count:", int(Z.sum()), "autosomal:", int((~Z).sum()))
+print(
+    "Mapped samples:",
+    mapping.genotype_id.ne("").sum(),
+    "recorded sex",
+    pd.Series(known).value_counts().to_dict(),
+)
+print(
+    "Capture target female het:",
+    pd.crosstab(
+        td[td.chromosome.str.startswith("ChrZ")].recorded_sex,
+        td[td.chromosome.str.startswith("ChrZ")].raw_alt_dosage,
+    ).to_string(),
+)
+print("Audit complete:", O)
+```
+
+## Assign sex and calculate the memory score
+
+Female birds carry one Z chromosome and males carry two, so Z heterozygosity and Z read depth relative to autosomal depth provide complementary evidence for genetic sex. We used independent Z markers and a training subset of birds with recorded sex to apply the study-specific marker and depth criteria. Both signals have been used for sex assignment in wild passerines ([Sebastianelli et al., 2024](https://doi.org/10.1038/s41467-024-47305-5) and [Lee et al., 2026](https://doi.org/10.1093/g3journal/jkag307)).
+
+```{python infer-sex}
+#Use background Z markers to infer sex independently of the memory SNPs we want to score
+from pathlib import Path
+import os, sys, json
+import numpy as np
+import pandas as pd
+
+sys.stdout.reconfigure(encoding="utf-8")
+P = Path("data")
+O = Path("results/core")
+T = O / "tables"
+I = O / "inputs"
+nc = dict(np.load(I / "neutral_genotype_cache.npz"))
+sm = pd.read_csv(
+    T / "02_background_genetic_sex_metrics.csv",
+    dtype={"genotype_id": str, "source_sample_id": str},
+).fillna({"recorded_sex": "", "genotype_id": ""})
+G = nc["dosage"]
+sites = np.asarray(nc["sites"])
+zmask = np.char.startswith(sites.astype(str), "ChrZ")
+dpix = {s: i for i, s in enumerate(nc["depthzsite"])}
+rng = np.random.default_rng(20261104)
+train = np.zeros(len(sm), dtype=bool)
+for sx in ["F", "M"]:
+    ix = np.flatnonzero((sm.recorded_sex == sx) & (sm.n_Z_called > 1000))
+    rng.shuffle(ix)
+    train[ix[: int(0.7 * len(ix))]] = True
+fm = train & (sm.recorded_sex.values == "F")
+mm = train & (sm.recorded_sex.values == "M")
+F = G[:, fm]
+M = G[:, mm]
+nf = (F >= 0).sum(axis=1)
+nm = (M >= 0).sum(axis=1)
+hf = (F == 1).sum(axis=1) / np.maximum(nf, 1)
+hm = (M == 1).sum(axis=1) / np.maximum(nm, 1)
+select = zmask & (nf >= 100) & (nm >= 100) & (hf <= 0.02) & (hm >= 0.15)
+#Physical thinning using 10kb
+selected = []
+last = {}
+for j in sorted(
+    np.flatnonzero(select),
+    key=lambda j: (sites[j].split(":")[0], int(sites[j].split(":")[1])),
+):
+    chrom, pos = sites[j].split(":")
+    pos = int(pos)
+    if pos - last.get(chrom, -10000000) >= 10000:
+        selected.append(j)
+        last[chrom] = pos
+assert len(selected) >= 30, len(selected)
+markers = pd.DataFrame(
+    {
+        "site_index": selected,
+        "snp_id": sites[selected],
+        "train_n_F": nf[selected],
+        "train_n_M": nm[selected],
+        "train_het_F": hf[selected],
+        "train_het_M": hm[selected],
+    }
+)
+markers.to_csv(T / "05_independent_background_Z_sex_markers.csv", index=False)
+DP = nc["dpz"][[dpix[x] for x in sites[selected]]].astype(float)
+X = G[selected]
+ok = (X >= 0) & (DP >= 8)
+sm["sex_marker_n_called_DP8"] = ok.sum(axis=0)
+sm["sex_marker_heterozygosity"] = ((X == 1) & ok).sum(axis=0) / np.maximum(
+    ok.sum(axis=0), 1
+)
+dd = DP.copy()
+dd[dd < 1] = np.nan
+sm["sex_marker_median_depth"] = np.nanmedian(dd, axis=0)
+sm["sex_marker_Z_A_ratio"] = sm.sex_marker_median_depth / sm.median_depth_a
+male_ratio = np.nanmedian(
+    sm.loc[train & (sm.recorded_sex.values == "M"), "sex_marker_Z_A_ratio"]
+)
+sm["sex_marker_depth_normalized_to_M"] = sm.sex_marker_Z_A_ratio / male_ratio
+good = sm.sex_marker_n_called_DP8 >= 30
+sm["genotype_sex"] = np.select(
+    [
+        good & (sm.sex_marker_heterozygosity <= 0.03),
+        good & (sm.sex_marker_heterozygosity >= 0.08),
+    ],
+    ["F", "M"],
+    default="",
+)
+sm["depth_sex"] = np.select(
+    [
+        good & (sm.sex_marker_depth_normalized_to_M <= 0.70),
+        good & (sm.sex_marker_depth_normalized_to_M >= 0.85),
+    ],
+    ["F", "M"],
+    default="",
+)
+sm["genetic_consensus"] = np.where(
+    (sm.genotype_sex != "") & (sm.genotype_sex == sm.depth_sex), sm.genotype_sex, ""
+)
+sm["training_sample"] = train
+sm["recorded_genotype_conflict"] = (
+    (sm.recorded_sex != "") & (sm.genotype_sex != "") & (sm.recorded_sex != sm.genotype_sex)
+)
+
+sm["primary_sex"] = sm.genetic_consensus
+compatible = (
+    (sm.primary_sex == "")
+    & (sm.recorded_sex != "")
+    & ((sm.genotype_sex == "") | (sm.genotype_sex == sm.recorded_sex))
+)
+sm.loc[compatible, "primary_sex"] = sm.loc[compatible, "recorded_sex"]
+sm["sex_source"] = np.where(
+    sm.genetic_consensus != "",
+    "background_genotype_depth_consensus",
+    np.where(compatible, "recorded_sex_compatible", "unresolved"),
+)
+sm["heterozygosity_sensitivity_sex"] = np.where(
+    sm.genotype_sex != "", sm.genotype_sex, sm.recorded_sex
+)
+sm.to_csv(T / "06_inferred_sex_and_confidence.csv", index=False)
+sm[(sm.recorded_sex != "") & ~sm.training_sample].groupby(
+    ["recorded_sex", "genotype_sex", "genetic_consensus"], dropna=False
+).size().reset_index(name="n").to_csv(
+    T / "07_held_out_recorded_sex_agreement.csv", index=False
+)
+sm[sm.recorded_genotype_conflict].to_csv(
+    T / "08_recorded_vs_genetic_sex_conflicts.csv", index=False
+)
+summary = {
+    "n_background_markers": len(selected),
+    "marker_min_DP": 8,
+    "marker_min_calls": 30,
+    "female_het_max": 0.03,
+    "male_het_min": 0.08,
+    "depth_F_max": 0.70,
+    "depth_M_min": 0.85,
+    "male_median_Z_A_ratio_for_normalization": float(male_ratio),
+    "n_capture_samples": len(sm),
+    "n_genotype_F": int((sm.genotype_sex == "F").sum()),
+    "n_genotype_M": int((sm.genotype_sex == "M").sum()),
+    "n_primary_F": int((sm.primary_sex == "F").sum()),
+    "n_primary_M": int((sm.primary_sex == "M").sum()),
+    "n_unresolved_primary": int((sm.primary_sex == "").sum()),
+    "n_recorded_genotype_conflicts": int(sm.recorded_genotype_conflict.sum()),
+}
+(O / "sex_inference_summary.json").write_text(json.dumps(summary, indent=2))
+print(json.dumps(summary, indent=2))
+print(
+    pd.crosstab(
+        sm.recorded_sex.replace("", "unknown"), sm.primary_sex.replace("", "unresolved")
+    ).to_string()
+)
+print("Genotype/depth cross-tab")
+print(
+    pd.crosstab(
+        sm.genotype_sex.replace("", "unknown"), sm.depth_sex.replace("", "unknown")
+    ).to_string()
+)
+```
+
+We summed allele dosages weighted by their GWAS effects and used locus mean imputation after filtering for call completeness. For this dataset, imputation means were calculated by sex and sequencing source where possible. We kept the discovery dosage scale when scoring female Z genotypes and counted one physical Z copy per female when estimating allele frequencies. The scoring and background comparisons follow published approaches to weighted dosage scores and allele frequency matched references ([Collister et al., 2022](https://doi.org/10.3389/fgene.2022.818574) and [Berg and Coop, 2014](https://doi.org/10.1371/journal.pgen.1004412)).
+
+```{python calculate-pgs}
+#Use GWAS dosages for scores and physical chromosome counts for frequencies
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import json, os, re
+
+P = Path("data")
+O = Path("results/core")
+T = O / "tables"
+I = O / "inputs"
+AUDIT = T
+rng = np.random.default_rng(20261104)
+meta = pd.read_csv(P / "metadata/genotype_records.csv", dtype=str)
+sex = pd.read_csv(
+    AUDIT / "06_inferred_sex_and_confidence.csv", dtype={"genotype_id": str}
+).fillna("")
+sex = sex[sex.genotype_id != ""].drop_duplicates("genotype_id").set_index("genotype_id")
+old = pd.read_csv(P / "matching/original_sample_reference.csv", dtype={"genotype_id": str})
+weights = pd.read_csv(P / "gwas/weights.csv").set_index("snp")
+calls = pd.read_csv(P / "genotypes/focal_dosages_and_annotations.csv", dtype={"ID": str})
+snps = weights.index.to_numpy()
+beta = weights.prs_beta.to_numpy()
+mat = calls.pivot(index="ID", columns="snp", values="minor_dosage").reindex(columns=snps)
+az = np.array([not s.startswith("ChrZ") for s in snps])
+nn = mat.notna().to_numpy()
+eligible_ids = (nn[:, az].sum(1) >= 70) | (nn[:, ~az].sum(1) >= 8) | (nn.sum(1) >= 80)
+ids = mat.index.to_numpy()[eligible_ids]
+raw = (
+    calls.pivot(index="ID", columns="snp", values="minor_dosage")
+    .reindex(index=ids, columns=snps)
+    .to_numpy(float)
+)
+z = np.array([s.startswith("ChrZ") for s in snps])
+fsex = []
+source = []
+for gid in ids:
+    q = meta[meta.ID_side == gid]
+    sources = q.Sample_type.dropna().unique()
+    assert len(sources) == 1, (gid, sources)
+    source.append(sources[0])
+    if sources[0] == "Sequence.capture":
+        fsex.append(sex.loc[gid, "primary_sex"] if gid in sex.index else "")
+    else:
+        sx = q.Sex.dropna().unique()
+        fsex.append(sx[0] if len(sx) == 1 else "")
+fsex = np.array(fsex)
+source = np.array(source)
+F = fsex == "F"
+M = fsex == "M"
+known = F | M
+audit = []
+for j in np.flatnonzero(z):
+    audit.append(
+        dict(
+            snp=snps[j],
+            n_female=int(np.isfinite(raw[F, j]).sum()),
+            female_heterozygosity=float(
+                np.sum(raw[F, j] == 1) / np.isfinite(raw[F, j]).sum()
+            ),
+            n_male=int(np.isfinite(raw[M, j]).sum()),
+            male_heterozygosity=float(
+                np.sum(raw[M, j] == 1) / np.isfinite(raw[M, j]).sum()
+            ),
+        )
+    )
+audit = pd.DataFrame(audit)
+audit["strict_keep"] = audit.female_heterozygosity <= 0.02
+audit.to_csv(T / "09_focal_Z_hemizygosity_QC.csv", index=False)
+strict = z & np.isin(snps, audit.loc[audit.strict_keep, "snp"])
+keep = (~z) | strict
+effect = raw.copy()
+clean = effect.copy()
+clean[np.ix_(F, z)] = np.where(raw[np.ix_(F, z)] == 1, np.nan, clean[np.ix_(F, z)])
+clean[np.ix_(~known, z)] = np.nan
+physical = clean.copy()
+physical[np.ix_(F, z)] /= 2
+#Metadata matches exact source-qualified ID_side
+md = meta[
+    meta.ID_side.isin(ids) & meta.Category.isin(["Breeder", "Nestling.sampled"])
+].copy()
+md = md.rename(columns={"ID_side": "genotype_id", "Sex": "recorded_sex"})
+md["Year"] = pd.to_numeric(md.Year)
+md["life_stage"] = np.where(md.Category == "Breeder", "Adult", "Nestling")
+md["analysis_group"] = np.select(
+    [
+        (md.Elevation == "H") & (md.life_stage == "Adult"),
+        (md.Elevation == "L") & (md.life_stage == "Adult"),
+        (md.Elevation == "H") & (md.life_stage == "Nestling"),
+    ],
+    ["adult_high", "adult_low", "high_nestling"],
+    default="excluded",
+)
+md = md[md.analysis_group != "excluded"].drop_duplicates(
+    ["genotype_id", "Year", "analysis_group"]
+)
+md["Sex"] = md.genotype_id.map(dict(zip(ids, fsex)))
+md["source"] = md.genotype_id.map(dict(zip(ids, source)))
+snow = pd.read_csv(P / "environment/april1_snow_depth.csv")[
+    ["Year", "Elevation", "april1_snow_depth"]
+].drop_duplicates()
+md = md.merge(snow, on=["Year", "Elevation"], how="left", validate="many_to_one")
+
+
+def cleanband(x):
+    return re.sub("[^0-9]", "", str(x)) if pd.notna(x) else ""
+
+
+md["band_key"] = md.SilverBand.map(cleanband)
+md["individual_key"] = np.where(
+    md.band_key != "", "band:" + md.band_key, "genotype:" + md.genotype_id
+)
+md["total_target_calls"] = md.genotype_id.map(dict(zip(ids, np.isfinite(raw).sum(1))))
+dups = md[md.duplicated(["individual_key", "Year", "analysis_group"], keep=False)].copy()
+dups.to_csv(T / "10b_duplicate_biological_bird_year_audit.csv", index=False)
+md = md.sort_values(
+    ["total_target_calls", "source", "genotype_id"], ascending=[False, True, True]
+).drop_duplicates(["individual_key", "Year", "analysis_group"])
+md.to_csv(T / "10_source_qualified_individual_year_metadata.csv", index=False)
+oldmd = old[old.chromosome_class == "Combined"][
+    ["genotype_id", "Year", "analysis_group"]
+].drop_duplicates()
+reconcile = oldmd.merge(
+    md[["genotype_id", "Year", "analysis_group"]], how="outer", indicator=True
+)
+reconcile[reconcile._merge != "both"].to_csv(
+    T / "11_metadata_reconciliation.csv", index=False
+)
+
+
+def impute(X, groups):
+    X = X.copy()
+    for g in np.unique(groups):
+        ix = np.flatnonzero(groups == g)
+        avg = np.nanmean(X[ix], axis=0)
+        avg = np.where(np.isfinite(avg), avg, np.nanmean(X, axis=0))
+        X[ix] = np.where(np.isnan(X[ix]), avg, X[ix])
+    return X
+
+
+scoreframes = []
+matrices = {}
+qc = {}
+for version, base, subset, imp in [
+    ("source_fixed_unmasked", effect, np.ones(len(z), bool), False),
+    ("sex_aware_12Z", clean, np.ones(len(z), bool), False),
+    ("strict_Z", clean, keep, False),
+    ("strict_Z_imputed", clean, keep, True),
+    ("physical_copy_Z_imputed", physical, keep, True),
+]:
+    for cl, mask in [("Autosomal", ~z), ("ChrZ", z & subset), ("Combined", subset)]:
+        X = base[:, mask]
+        b = beta[mask]
+        n = np.isfinite(X).sum(axis=1)
+        required = int(
+            np.ceil(len(b) * dict(Autosomal=70 / 82, ChrZ=8 / 12, Combined=80 / 94)[cl])
+        )
+        eligible = n >= required
+        if version != "source_fixed_unmasked" and cl != "Autosomal":
+            eligible &= known
+        Xi = (
+            impute(X, np.char.add(source.astype(str), fsex.astype(str)))
+            if imp
+            else np.nan_to_num(X, nan=0)
+        )
+        score = Xi @ b
+        score[~eligible] = np.nan
+        norm = np.full(len(ids), np.abs(b).sum()) if imp else np.isfinite(X) @ np.abs(b)
+        sf = pd.DataFrame(
+            {
+                "genotype_id": ids,
+                "version": version,
+                "chromosome_class": cl,
+                "n_loci": len(b),
+                "n_called": n,
+                "eligible": eligible,
+                "pgs": score,
+                "pgs_weight_normalized": score / np.maximum(norm, 1e-10),
+            }
+        )
+        scoreframes.append(sf)
+        matrices[(version, cl)] = score
+        qc[(version, cl)] = eligible
+scores = pd.concat(scoreframes, ignore_index=True)
+scores.to_csv(T / "12_genotype_scores_by_handling.csv", index=False)
+records = md.merge(scores, on="genotype_id")
+records.to_csv(T / "13_individual_year_scores.csv", index=False)
+annual = (
+    records.groupby(
+        ["version", "chromosome_class", "analysis_group", "Year"], observed=True
+    )
+    .agg(
+        mean_pgs=("pgs", "mean"),
+        n=("pgs", "count"),
+        mean_normalized=("pgs_weight_normalized", "mean"),
+    )
+    .reset_index()
+)
+annual.to_csv(T / "14_annual_scores.csv", index=False)
+cells = (
+    records[records.Sex.isin(["F", "M"])]
+    .groupby(
+        ["version", "chromosome_class", "analysis_group", "Year", "Sex"], observed=True
+    )
+    .agg(mean_pgs=("pgs", "mean"), n=("pgs", "count"))
+    .reset_index()
+)
+cells.to_csv(T / "15_sex_specific_annual_scores.csv", index=False)
+balanced = (
+    cells.pivot(
+        index=["version", "chromosome_class", "analysis_group", "Year"],
+        columns="Sex",
+        values="mean_pgs",
+    )
+    .dropna()
+    .reset_index()
+)
+balanced["mean_pgs"] = (balanced.F + balanced.M) / 2
+balanced.to_csv(T / "16_equal_sex_weighted_annual_scores.csv", index=False)
+np.savez_compressed(
+    O / "corrected_focal_matrices.npz",
+    ids=ids.astype(str),
+    snps=snps.astype(str),
+    beta=beta,
+    alt_dosage=raw,
+    effect_dosage=clean,
+    physical_effect_dosage=physical,
+    sex=fsex.astype(str),
+    source=source.astype(str),
+    strict_keep=keep,
+)
+print(
+    "Focal scoring complete",
+    len(md),
+    "individual-years",
+    len(ids),
+    "genotypes; strict Z loci",
+    strict.sum(),
+    flush=True,
+)
+#Physical allele frequencies, with one female / two male Z copies; unknown sex excluded Z
+af = []
+for (group, year), q in md.groupby(["analysis_group", "Year"]):
+    ix = np.flatnonzero(np.isin(ids, q.genotype_id))
+    D = physical[ix]
+    for j, snp in enumerate(snps):
+        valid = np.isfinite(D[:, j])
+        ploidy = np.where(fsex[ix] == "F", 1, 2) if z[j] else np.full(len(ix), 2)
+        denom = ploidy[valid].sum()
+        ac = float(np.nansum(D[:, j]))
+        ac = ac if beta[j] > 0 else denom - ac
+        af.append(
+            dict(
+                analysis_group=group,
+                Year=year,
+                snp=snp,
+                is_Z=z[j],
+                strict_keep=keep[j],
+                n_called=int(valid.sum()),
+                allele_count=ac,
+                allele_number=int(denom),
+                frequency=ac / denom if denom else np.nan,
+            )
+        )
+pd.DataFrame(af).to_csv(T / "17_sex_aware_allele_frequencies.csv", index=False)
+#Matched null: same capture-only genotype cohort in focal and each neutral panel
+nc = dict(np.load(I / "neutral_genotype_cache.npz"))
+G = nc["dosage"].astype(float)
+G[G < 0] = np.nan
+sites = nc["sites"].astype(str)
+lookup = {s: i for i, s in enumerate(sites)}
+sm = pd.read_csv(
+    AUDIT / "00_capture_sample_mapping.csv", dtype={"genotype_id": str}
+).fillna("")
+sm["Sex"] = sm.genotype_id.map(dict(zip(ids, fsex))).fillna("")
+SF = sm.Sex.to_numpy() == "F"
+SM = sm.Sex.to_numpy() == "M"
+SK = SF | SM
+hz = (G[:, SF] == 1).sum(axis=1) / np.maximum(np.isfinite(G[:, SF]).sum(axis=1), 1)
+ZG = np.char.startswith(sites, "ChrZ")
+AUT = np.array([bool(re.match(r"^Chr\d+[A-Z]?_", s)) for s in sites])
+G[np.ix_(ZG, SF)] = np.where(G[np.ix_(ZG, SF)] == 1, np.nan, G[np.ix_(ZG, SF)])
+G[np.ix_(ZG, ~SK)] = np.nan
+physicalG = G.copy()
+physicalG[np.ix_(ZG, SF)] /= 2
+denom = np.isfinite(physicalG) * np.where(ZG[:, None] & SF[None, :], 1, 2)
+reference_columns = sm.genotype_id.isin(ids).to_numpy()
+reference_call_rate = np.isfinite(G[:, reference_columns]).mean(axis=1)
+freq = np.nansum(physicalG[:, reference_columns], axis=1) / np.maximum(
+    denom[:, reference_columns].sum(axis=1), 1
+)
+maf = np.minimum(freq, 1 - freq)
+markers = set(pd.read_csv(AUDIT / "05_independent_background_Z_sex_markers.csv").snp_id)
+focalz = [(s.rsplit(".", 1)[0], int(s.rsplit(".", 1)[1])) for s in snps[z]]
+pool = []
+for j in np.flatnonzero(ZG & (hz <= 0.02) & (np.isfinite(G[:, SK]).mean(axis=1) >= 0.95)):
+    ch, pos = sites[j].split(":")
+    pos = int(pos)
+    if sites[j] not in markers and all(ch != c or abs(pos - p) > 10000 for c, p in focalz):
+        pool.append(j)
+pool = np.array(pool)
+assert len(pool) > 100
+keys = pd.read_csv(P / "matching/original_pairs.csv.gz")
+keys = keys[keys.snp.isin(snps[keep])].copy()
+rebuilt = []
+tcidx = {r.genotype_id: int(r.column_index) for r in sm.itertuples() if r.genotype_id}
+ididx = {x: i for i, x in enumerate(ids)}
+fci = np.array([i for i, g in enumerate(ids) if g in tcidx], dtype=int)
+fpl = np.where((fsex[fci, None] == "F") & z[None, :], 1, 2)
+fvalid = np.isfinite(physical[fci])
+focal_counted_frequency = np.nansum(physical[fci], axis=0) / np.maximum(
+    (fpl * fvalid).sum(axis=0), 1
+)
+orientation_audit = []
+qmd = md[md.genotype_id.isin(tcidx)].copy()
+focalcache = {}
+nullrows = []
+for cl, mask in [("Autosomal", ~z), ("ChrZ", strict), ("Combined", keep)]:
+    eligible = dict(zip(ids, qc[("strict_Z_imputed", cl)]))
+    q = qmd[qmd.genotype_id.map(eligible)].copy()
+    q["focal_score"] = q.genotype_id.map(dict(zip(ids, matrices[("strict_Z_imputed", cl)])))
+    q["chromosome_class"] = cl
+    focalcache[cl] = q
+pd.concat(focalcache.values()).to_csv(
+    T / "18_capture_only_matched_focal_records.csv", index=False
+)
+# Physical allele counts for matched-panel enrichment and autosomal selection
+panel_ids = sorted(keys.neutral_set.unique())
+group_order = ["adult_high", "adult_low", "high_nestling"]
+year_order = list(range(2015, 2024))
+slotnames = snps[keep]
+slotz = z[keep]
+slotbeta = beta[keep]
+NAC = np.zeros((len(panel_ids), 3, 9, len(slotnames)))
+NAN = NAC.copy()
+SAC = np.zeros((len(panel_ids), 3, 9, int((~z).sum())))
+SAN = SAC.copy()
+FAC = np.zeros((3, 9, len(slotnames)))
+FAN = FAC.copy()
+FSAC = np.zeros((3, 9, int((~z).sum())))
+FSAN = FSAC.copy()
+
+
+def counts(D, sx, isz, b):
+    pl = np.where((sx[:, None] == "F") & isz[None, :], 1, 2)
+    valid = np.isfinite(D)
+    ben = np.where(b[None, :] > 0, D, pl - D)
+    return np.nansum(ben, axis=0), (pl * valid).sum(axis=0)
+
+
+for cl, mk in [("Combined", keep), ("Autosomal", ~z)]:
+    q = focalcache[cl]
+    for gi, gn in enumerate(group_order):
+        for yi, yr in enumerate(year_order):
+            gids = q.loc[(q.analysis_group == gn) & (q.Year == yr), "genotype_id"]
+            ix = np.array([ididx[g] for g in gids], dtype=int)
+            ac, an = counts(physical[ix][:, mk], fsex[ix], z[mk], beta[mk])
+            if cl == "Combined":
+                FAC[gi, yi] = ac
+                FAN[gi, yi] = an
+            else:
+                FSAC[gi, yi] = ac
+                FSAN[gi, yi] = an
+groups = {
+    cl: [(a, y, g.index.to_numpy()) for (a, y), g in q.groupby(["analysis_group", "Year"])]
+    for cl, q in focalcache.items()
+}
+# index metadata rows explicitly to avoid duplicated genotype/year alignment errors.
+for ns, k in keys.groupby("neutral_set", sort=True):
+    k = k.set_index("snp").reindex(snps[keep]).reset_index()
+    used = []
+    nidx = []
+    orient = []
+    reserved = set(k.loc[~k.snp.str.startswith("ChrZ"), "neutral_snp_id"])
+    for r in k.itertuples():
+        j = np.flatnonzero(snps == r.snp)[0]
+        ff = focal_counted_frequency[j]
+        fm = min(ff, 1 - ff)
+        rematched = False
+        class_mismatch = False
+        unplaced = False
+        if r.snp.startswith("ChrZ"):
+            available = pool.copy()
+            for uj in used:
+                uc, up = sites[uj].split(":")
+                available = np.array(
+                    [
+                        aj
+                        for aj in available
+                        if sites[aj].split(":")[0] != uc
+                        or abs(int(sites[aj].split(":")[1]) - int(up)) >= 10000
+                    ]
+                )
+            cand = available[np.abs(maf[available] - fm) <= 0.01]
+            tol = 0.01
+            if len(cand) == 0:
+                cand = available
+                tol = float(np.min(abs(maf[cand] - fm)))
+                cand = cand[np.abs(maf[cand] - fm) <= tol + 1e-10]
+            ix = int(rng.choice(cand))
+            used.append(ix)
+            usealt = abs(freq[ix] - ff) <= abs(1 - freq[ix] - ff)
+            rebuilt.append(
+                dict(
+                    neutral_set=ns,
+                    snp=r.snp,
+                    neutral_snp_id=sites[ix],
+                    focal_effect_frequency=ff,
+                    neutral_effect_frequency=freq[ix] if usealt else 1 - freq[ix],
+                    maf_error=abs(maf[ix] - fm),
+                    matching_tolerance=tol,
+                    use_alt=usealt,
+                )
+            )
+        else:
+            ix = lookup[r.neutral_snp_id]
+            class_mismatch = bool(ZG[ix])
+            unplaced = not bool(AUT[ix]) and not class_mismatch
+            if not AUT[ix] or abs(maf[ix] - fm) > 0.01:
+                chrom = r.snp.rsplit(".", 1)[0] if not AUT[ix] else sites[ix].split(":")[0]
+                available = np.flatnonzero(
+                    AUT & (np.abs(maf - fm) <= 0.01) & (reference_call_rate >= 0.95)
+                )
+                fch, fpos = r.snp.rsplit(".", 1)
+                fpos = int(fpos)
+                available = np.array(
+                    [
+                        a
+                        for a in available
+                        if sites[a] not in reserved
+                        and (
+                            sites[a].split(":")[0] != fch
+                            or abs(int(sites[a].split(":")[1]) - fpos) > 2000
+                        )
+                    ],
+                    dtype=int,
+                )
+                preferred = np.array(
+                    [a for a in available if sites[a].split(":")[0] == chrom], dtype=int
+                )
+                if len(preferred) > 0:
+                    available = preferred
+                if len(available) == 0:
+                    raise ValueError(("No autosomal MAF-matched replacement", ns, r.snp))
+                ix = int(rng.choice(available))
+                reserved.add(sites[ix])
+                rematched = True
+            # Match the ACTUAL counted allele frequency, not a minor/common label.
+            
+            usealt = abs(freq[ix] - ff) <= abs(1 - freq[ix] - ff)
+        nf = freq[ix] if usealt else 1 - freq[ix]
+        orientation_audit.append(
+            dict(
+                neutral_set=ns,
+                snp=r.snp,
+                neutral_snp_id=sites[ix],
+                focal_counted_frequency=ff,
+                neutral_counted_frequency=nf,
+                absolute_frequency_error=abs(nf - ff),
+                use_alt=usealt,
+                autosomal_partner_rematched=rematched,
+                original_autosomal_slot_had_Z_partner=class_mismatch,
+                original_autosomal_slot_was_unplaced=unplaced,
+            )
+        )
+        nidx.append(ix)
+        orient.append(usealt)
+    X = G[nidx].T
+    X = np.where(np.array(orient)[None, :], X, 2 - X)
+    Xphys = X.copy()
+    Xphys[np.ix_(SF, slotz)] /= 2
+    si = panel_ids.index(ns)
+    for cl, slotmask in [
+        ("Combined", np.ones(len(slotnames), bool)),
+        ("Autosomal", ~slotz),
+    ]:
+        q = focalcache[cl]
+        for gi, gn in enumerate(group_order):
+            for yi, yr in enumerate(year_order):
+                gids = q.loc[(q.analysis_group == gn) & (q.Year == yr), "genotype_id"]
+                ii = np.array([tcidx[g] for g in gids], dtype=int)
+                ac, an = counts(
+                    Xphys[ii][:, slotmask],
+                    sm.Sex.to_numpy()[ii],
+                    slotz[slotmask],
+                    slotbeta[slotmask],
+                )
+                if cl == "Combined":
+                    NAC[si, gi, yi] = ac
+                    NAN[si, gi, yi] = an
+                else:
+                    SAC[si, gi, yi] = ac
+                    SAN[si, gi, yi] = an
+    X = impute(X, sm.Sex.to_numpy().astype(str))
+    B = k.prs_beta.to_numpy()
+    for cl, mask in [
+        ("Autosomal", ~z[keep]),
+        ("ChrZ", z[keep]),
+        ("Combined", np.ones(keep.sum(), bool)),
+    ]:
+        sc = X[:, mask] @ B[mask]
+        q = focalcache[cl]
+        for a, y, ind in groups[cl]:
+            rows = q.loc[ind]
+            vals = np.array([sc[tcidx[g]] for g in rows.genotype_id])
+            ss = rows.Sex.to_numpy()
+            fv = rows.focal_score.to_numpy()
+            bf = np.mean(fv[ss == "F"]) if (ss == "F").any() else np.nan
+            bm = np.mean(fv[ss == "M"]) if (ss == "M").any() else np.nan
+            nf = np.mean(vals[ss == "F"]) if (ss == "F").any() else np.nan
+            nm = np.mean(vals[ss == "M"]) if (ss == "M").any() else np.nan
+            nullrows.append(
+                (
+                    ns,
+                    cl,
+                    a,
+                    y,
+                    len(rows),
+                    float(fv.mean()),
+                    float(vals.mean()),
+                    (bf + bm) / 2,
+                    (nf + nm) / 2,
+                )
+            )
+    if len(rebuilt) % 800 == 0:
+        print("Panel", ns, flush=True)
+pd.DataFrame(rebuilt).to_csv(T / "19_rebuilt_strict_Z_neutral_pair_key.csv", index=False)
+oa = pd.DataFrame(orientation_audit)
+oa.to_csv(T / "19b_all_neutral_counted_allele_orientation_audit.csv", index=False)
+assert oa.absolute_frequency_error.max() <= 0.0100001, oa.absolute_frequency_error.max()
+nd = pd.DataFrame(
+    nullrows,
+    columns=[
+        "neutral_set",
+        "chromosome_class",
+        "analysis_group",
+        "Year",
+        "n",
+        "focal_mean",
+        "neutral_mean",
+        "focal_equal_sex_mean",
+        "neutral_equal_sex_mean",
+    ],
+)
+nd.to_csv(T / "20_same_sample_focal_neutral_annual_scores.csv", index=False)
+np.savez_compressed(
+    O / "matched_allele_counts.npz",
+    neutral_set=panel_ids,
+    groups=group_order,
+    years=year_order,
+    snps=slotnames.astype(str),
+    is_Z=slotz,
+    FAC=FAC,
+    FAN=FAN,
+    NAC=NAC,
+    NAN=NAN,
+    FSAC=FSAC,
+    FSAN=FSAN,
+    SAC=SAC,
+    SAN=SAN,
+)
+print("Rebuilt", nd.neutral_set.nunique(), "panels; clean Z pool", len(pool), flush=True)
+summary = {
+    "strict_Z_loci": int(strict.sum()),
+    "original_Z_loci": int(z.sum()),
+    "n_primary_genotype_ids": len(ids),
+    "source_qualified_individual_years": len(md),
+    "neutral_clean_Z_pool": len(pool),
+    "neutral_panels": int(nd.neutral_set.nunique()),
+    "sex_known_genotype_ids": int(known.sum()),
+}
+(O / "score_rebuild_summary.json").write_text(json.dumps(summary, indent=2))
+```
+
+We reconstructed breeding encounter histories by linking scored birds to the banding and annual status records. The response is whether a bird was subsequently recorded breeding. Individual marking and repeated encounters have been used to study breeding recruitment and longevity in this population ([Whitenack et al., 2025](https://doi.org/10.1093/ornithology/ukaf006) and [Welklin et al., 2024](https://pubmed.ncbi.nlm.nih.gov/39236187/)).
+
+```{python match-field-records}
+#Link scored birds to the encounter records before fitting the breeding re-encounter model
+from pathlib import Path
+import os, re, json
+import pandas as pd
+import numpy as np
+
+P = Path("data")
+BASE = Path("results/core")
+O = BASE
+T = O / "tables"
+m = pd.read_csv(
+    T / "10_source_qualified_individual_year_metadata.csv", dtype={"genotype_id": str}
+)
+b = pd.read_csv(P / "metadata/banding.csv", dtype=str, encoding="latin1")
+a = pd.read_csv(P / "metadata/annual_status.csv", dtype=str, encoding="latin1")
+
+
+def clean(x):
+    if pd.isna(x):
+        return ""
+    return str(x).strip().upper()
+
+
+def band(x):
+    return re.sub("[^0-9]", "", clean(x))
+
+
+maps = {k: {} for k in ["bird", "band", "blood"]}
+for r in b.itertuples(index=False, name=None):
+    d = dict(zip(b.columns, r))
+    bid = clean(d["BirdID"])
+    if not bid:
+        continue
+    for k, vals in [
+        ("bird", [bid]),
+        ("band", [band(d["SilverBand"])]),
+        ("blood", clean(d["Blood.Sample"]).split(";")),
+    ]:
+        for val in vals:
+            val = clean(val)
+            if val:
+                maps[k].setdefault(val, set()).add(bid)
+cross = []
+for gid, g in m.groupby("genotype_id"):
+    band_candidates = set()
+    bird_candidates = set()
+    blood_candidates = set()
+    for r in g.itertuples():
+        band_candidates |= maps["band"].get(band(r.SilverBand), set())
+        bird_candidates |= maps["bird"].get(clean(r.BirdID), set())
+        blood_candidates |= maps["blood"].get(clean(gid), set())
+    strong = band_candidates | bird_candidates
+    candidates = strong if strong else blood_candidates
+    bid = next(iter(candidates)) if len(candidates) == 1 else ""
+    cross.append(
+        dict(
+            genotype_id=gid,
+            Dryad_BirdID_clean=bid,
+            link_method="band_or_BirdID" if strong else "exact_blood_sample",
+            n_candidates=len(candidates),
+            blood_disagreement=bool(
+                bid and blood_candidates and bid not in blood_candidates
+            ),
+            candidates=";".join(sorted(candidates)),
+        )
+    )
+cross = pd.DataFrame(cross)
+cross.to_csv(T / "30a_identity_crosswalk.csv", index=False)
+a["bird"] = a.BirdID.map(clean)
+a["season_end_year"] = a.Season.str.extract(r"_(\d+)$")[0].astype(float) + 2000
+maxyr = int(a.season_end_year.max())
+a["active_breeding"] = a.Active_breeding.map(clean).isin(["Y", "YES", "1", "TRUE"])
+status = {k: g for k, g in a.groupby("bird")}
+m = m.merge(
+    cross[["genotype_id", "Dryad_BirdID_clean"]],
+    on="genotype_id",
+    how="left",
+    validate="many_to_one",
+)
+for window in ["ever", 1, 2, 3, 4, 5]:
+    vals = []
+    for r in m.itertuples():
+        bid = clean(r.Dryad_BirdID_clean)
+        yr = int(r.Year)
+        end = maxyr if window == "ever" else yr + window
+        if not bid or bid not in status or yr >= maxyr or end > maxyr:
+            vals.append(np.nan)
+            continue
+        ss = status[bid]
+        vals.append(
+            int(
+                (
+                    (ss.season_end_year > yr)
+                    & (ss.season_end_year <= end)
+                    & ss.active_breeding
+                ).any()
+            )
+        )
+    m["breeding_ever_after" if window == "ever" else f"breeding_within_{window}yr"] = vals
+m["followup_years"] = maxyr - m.Year
+m[
+    [
+        "genotype_id",
+        "Year",
+        "analysis_group",
+        "Dryad_BirdID_clean",
+        "followup_years",
+        "breeding_ever_after",
+    ]
+    + [f"breeding_within_{i}yr" for i in range(1, 6)]
+].to_csv(T / "30_rebuilt_reencounter_outcomes.csv", index=False)
+(O / "reencounter_reconstruction.json").write_text(
+    json.dumps(
+        {
+            "endpoint": "Active_breeding status in a season ending after sampling year; seasonal detection, not confirmed reproduction or direct survival",
+            "max_status_year": maxyr,
+            "matched_genotype_IDs": int(cross.Dryad_BirdID_clean.ne("").sum()),
+            "ambiguous_identity_links": int((cross.n_candidates > 1).sum()),
+            "last_year_without_followup_excluded": True,
+        },
+        indent=2,
+    )
+)
+print(
+    "Rebuilt identity crosswalk and re-encounter outcomes; matched",
+    cross.Dryad_BirdID_clean.ne("").sum(),
+    "genotypes.",
+    flush=True,
+)
+```
+

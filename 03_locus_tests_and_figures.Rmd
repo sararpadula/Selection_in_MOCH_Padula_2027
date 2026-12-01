@@ -1,0 +1,1839 @@
+---
+title: "Test individual loci and make the manuscript figures"
+author: "Sara Padula"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+Here we compare allele frequencies between elevations, run the relatedness and family analyses, and build the manuscript and supplementary figures.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, error = FALSE)
+Sys.setenv(OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1",
+           CHICKADEE_RSCRIPT = file.path(R.home("bin"),
+             if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"))
+python <- Sys.getenv("PYTHON", "python")
+
+#Run each Python chunk on its own so the large genotype arrays can be freed between steps
+knitr::knit_engines$set(python = function(options) {
+  script <- tempfile(fileext = ".py")
+  log <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(script, log)))
+  writeLines(options$code, script, useBytes = TRUE)
+  status <- system2(python, shQuote(script), stdout = log, stderr = log)
+  output <- readLines(log, warn = FALSE, encoding = "UTF-8")
+  if (status != 0L) stop(paste(output, collapse = "\n"), call. = FALSE)
+  knitr::engine_output(options, options$code, output)
+})
+```
+
+## Which SNPs differ between elevations?
+
+We fit separate regressions for the frequency of the allele associated with fewer memory errors at each SNP. The adult elevation comparison adjusted for calendar year, and the snow models estimated associations for annual frequencies and changes between consecutive years. For the target capture analyses, we fit the corresponding models to matched background SNPs. The regression and matched-background tests answer different questions, so we adjusted their p-values separately within each test family ([Berg and Coop, 2014](https://doi.org/10.1371/journal.pgen.1004412), [Phipson and Smyth, 2010](https://doi.org/10.2202/1544-6115.1585) and [Benjamini and Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)).
+
+```{python single-locus}
+#Fit the same regression to each focal SNP and the background SNPs paired with it. Adjust within test families
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import numpy as np
+import pandas as pd
+
+run = Path("results")
+data = Path("data")
+rscript = os.environ["CHICKADEE_RSCRIPT"]
+root = run / "core"
+tables = root / "tables"
+out = Path("results/snp_frequency")
+out.mkdir(parents=True, exist_ok=True)
+
+
+counts = dict(np.load(root / "matched_allele_counts.npz"))
+years, groups, snps, is_z = (counts[k] for k in ("years", "groups", "snps", "is_Z"))
+snowy_years = np.array([2017, 2019, 2023])
+nest = np.flatnonzero(groups == "high_nestling").item()
+high = np.flatnonzero(groups == "adult_high").item()
+low = np.flatnonzero(groups == "adult_low").item()
+assert len(snps) == 89 and is_z.sum() == 7 and len(counts["neutral_set"]) == 950
+assert np.array_equal(years, np.arange(2015, 2024))
+
+
+def frequencies(ac, an):
+    assert np.all((0 <= ac) & (ac <= an) & (an > 0))
+    return ac / an
+
+
+capture_af = frequencies(counts["FAC"], counts["FAN"])
+original_af = frequencies(counts["NAC"], counts["NAN"])
+full = pd.read_csv(tables / "17_sex_aware_allele_frequencies.csv")
+index = pd.MultiIndex.from_product([groups, years, snps])
+full_af = (
+    full.set_index(["analysis_group", "Year", "snp"]).loc[index, "frequency"].to_numpy()
+)
+full_af = full_af.reshape(capture_af.shape)
+assert np.isfinite(full_af).all()
+
+
+def tighter_nestling_reference():
+    """Reconstruct sex-aware counts for the tighter panels in the same birds."""
+    key = pd.read_csv(run / "winter/rematched_panel_keys.csv.gz").set_index(
+        ["panel", "snp"]
+    )
+    panels = key.index.unique("panel").sort_values()
+    pair = key.loc[pd.MultiIndex.from_product([panels, snps])]
+    assert len(panels) == 950 and pd.api.types.is_bool_dtype(pair.use_alt)
+    use_alt = pair.use_alt.to_numpy().reshape(950, 89)
+    matrix = np.load(root / "corrected_focal_matrices.npz")
+    focal_index = pd.Index(matrix["ids"])
+    focal_sites = pd.Index(matrix["snps"]).get_indexer(snps)
+    beta = matrix["beta"][focal_sites]
+    background = np.load(root / "inputs/neutral_genotype_cache.npz")
+    rows = pd.Index(background["sites"]).get_indexer(pair.matched_snp)
+    assert np.all(rows >= 0) and np.all(focal_sites >= 0)
+    unique, gather = np.unique(rows, return_inverse=True)
+    gather = gather.reshape(950, 89)
+    bg_sites = background["sites"][unique]
+    bg_z = np.char.startswith(bg_sites, "ChrZ")
+    assert np.array_equal(bg_z[gather], np.broadcast_to(is_z, gather.shape))
+    bg = background["dosage"][unique]
+    mapping = pd.read_csv(
+        tables / "00_capture_sample_mapping.csv", dtype={"genotype_id": str}
+    )
+    mapping = mapping.sort_values("column_index")
+    assert np.array_equal(mapping.raw_sample, background["samples"])
+    column = mapping.dropna(subset=["genotype_id"]).set_index("genotype_id").column_index
+    records = pd.read_csv(
+        tables / "18_capture_only_matched_focal_records.csv", dtype={"genotype_id": str}
+    )
+    birds = records.query(
+        "chromosome_class == 'Combined' and analysis_group == 'high_nestling'"
+    )
+    out_af = []
+    for yi, year in enumerate(years):
+        ids = birds.loc[birds.Year.eq(year), "genotype_id"]
+        i = focal_index.get_indexer(ids)
+        j = ids.map(column).to_numpy(dtype=int)
+        sex = matrix["sex"][i]
+        assert np.all(i >= 0) and np.isin(sex, ["F", "M"]).all()
+        female_z = bg_z[:, None] & (sex == "F")
+        sample = bg[:, j]
+        valid = (sample >= 0) & ~(female_z & (sample == 1))
+        copies = np.where(female_z, 1, 2)
+        alt = np.where(valid, sample / np.where(female_z, 2, 1), 0).sum(axis=1)[gather]
+        called = np.where(valid, copies, 0).sum(axis=1)[gather]
+        paired = np.where(use_alt, alt, called - alt)
+        favorable = np.where(beta > 0, paired, called - paired)
+        out_af.append(frequencies(favorable, called))
+
+        raw = matrix["physical_effect_dosage"][np.ix_(i, focal_sites)]
+        focal_ploidy = np.where((sex[:, None] == "F") & is_z, 1, 2)
+        focal_an = np.where(np.isfinite(raw), focal_ploidy, 0).sum(axis=0)
+        focal_alt = np.nansum(raw, axis=0)
+        focal_ac = np.where(beta > 0, focal_alt, focal_an - focal_alt)
+        assert np.array_equal(focal_an, counts["FAN"][nest, yi])
+        assert np.array_equal(focal_ac, counts["FAC"][nest, yi])
+    return np.stack(out_af, axis=1)
+
+
+tight_af = tighter_nestling_reference()
+snow = pd.read_csv(tables / "49_snow_depth_and_PGS_interval_context.csv")
+snow = snow.query("chromosome_class == 'Combined'")
+depth = (
+    snow.pivot(index="analysis_group", columns="Year", values="april1_snow_depth")
+    .loc[groups, years]
+    .to_numpy()
+)
+assert np.array_equal(np.sort(years[1:][np.argsort(depth[nest, 1:])[-3:]]), snowy_years)
+year_c = years - years.mean()
+
+
+def fit(y, design):
+    """OLS along the year axis. Remaining axes index matched panels and loci."""
+    inverse = np.linalg.inv(design.T @ design)
+    coefs = (inverse @ design.T) @ y
+    residuals = y - design @ coefs
+    df = design.shape[0] - design.shape[1]
+    se = np.sqrt((residuals**2).sum(axis=-2) / df * inverse[-1, -1])
+    effect = coefs[..., -1, :]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        t = np.divide(
+            effect, se, out=np.zeros_like(effect), where=(effect != 0) | (se != 0)
+        )
+    return effect, se, t, df
+
+
+elevation_design = np.column_stack([np.ones(18), np.tile(year_c, 2), np.repeat([0, 1], 9)])
+
+
+def elevation(y):
+    return np.concatenate([y[..., low, :, :], y[..., high, :, :]], axis=-2)
+
+
+
+models = []
+
+
+def add_model(test, group, scope, reference, y, design, background=None):
+    focal = fit(y, design)
+    null = fit(background, design) if background is not None else None
+    models.append(
+        dict(
+            test=test, group=group, scope=scope, reference=reference, focal=focal, null=null
+        )
+    )
+
+
+for scope, y in [("capture", capture_af), ("full_cohort", full_af)]:
+    ref = "original" if scope == "capture" else "none"
+    add_model(
+        "elevation",
+        "adults_high_minus_low",
+        scope,
+        ref,
+        elevation(y),
+        elevation_design,
+        elevation(original_af) if scope == "capture" else None,
+    )
+    for i, group in enumerate(groups):
+        reg_time = np.column_stack([np.ones(9), year_c])
+        snow_c = (depth[i] - depth[i].mean()) / 10
+        reg_snow = np.column_stack([np.ones(9), year_c, snow_c])
+        for test, design in [("temporal", reg_time), ("april1_snow", reg_snow)]:
+            add_model(
+                test,
+                str(group),
+                scope,
+                ref,
+                y[i],
+                design,
+                original_af[:, i] if scope == "capture" else None,
+            )
+            if scope == "capture" and i == nest:
+                add_model(
+                    test, str(group), scope, "tighter_nestling", y[i], design, tight_af
+                )
+
+
+        delta_snow = np.diff(depth[i]) / 10
+        delta_design = np.column_stack(
+            [np.ones(8), year_c[1:], delta_snow - delta_snow.mean()]
+        )
+        add_model(
+            "april1_snow_interval",
+            str(group),
+            scope,
+            ref,
+            np.diff(y[i], axis=0),
+            delta_design,
+            np.diff(original_af[:, i], axis=1) if scope == "capture" else None,
+        )
+        if scope == "capture" and i == nest:
+            add_model(
+                "april1_snow_interval",
+                str(group),
+                scope,
+                "tighter_nestling",
+                np.diff(y[i], axis=0),
+                delta_design,
+                np.diff(tight_af, axis=1),
+            )
+
+
+def bh(p):
+    order = np.argsort(p, axis=-1)
+    sorted_p = np.take_along_axis(p, order, axis=-1)
+    rank = np.arange(1, p.shape[-1] + 1)
+    q = np.minimum.accumulate((sorted_p * p.shape[-1] / rank)[..., ::-1], axis=-1)[
+        ..., ::-1
+    ]
+    return np.minimum(1, np.take_along_axis(q, np.argsort(order, axis=-1), axis=-1))
+
+
+r_code = """
+args <- commandArgs(trailingOnly = TRUE)
+x <- readBin(args[1], "double", n = as.integer(args[3]), endian = "little")
+n <- length(x) / 2L
+p <- 2 * pt(-abs(x[seq_len(n)]), df = x[n + seq_len(n)])
+writeBin(p, args[2], size = 8, endian = "little")
+"""
+t_chunks = []
+for m in models:
+    for name in ("focal", "null"):
+        if m[name] is not None:
+            _, _, t, df = m[name]
+            t_chunks.append((m, name, t, df))
+vec = np.concatenate([v.ravel() for _, _, v, _ in t_chunks])
+dfs = np.concatenate([np.full(v.size, df) for _, _, v, df in t_chunks])
+with tempfile.TemporaryDirectory() as temporary:
+    tmp = Path(temporary)
+    script = tmp / "pvalues.R"
+    script.write_text(r_code, encoding="utf-8")
+    payload = np.r_[vec, dfs].astype("<f8")
+    payload.tofile(tmp / "stats.bin")
+    subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            str(script),
+            str(tmp / "stats.bin"),
+            str(tmp / "p.bin"),
+            str(payload.size),
+        ],
+        check=True,
+    )
+    pv = np.fromfile(tmp / "p.bin", dtype="<f8")
+assert len(pv) == len(vec) and np.isfinite(pv).all()
+offset = 0
+for m, name, v, _ in t_chunks:
+    m[f"{name}_p"] = pv[offset : offset + v.size].reshape(v.shape)
+    offset += v.size
+
+
+def empirical(focal, null):
+    center = null.mean(axis=0)
+    distance = np.abs(null - center)
+    p = (1 + np.sum(distance >= np.abs(focal - center) - 1e-12, axis=0)) / (len(null) + 1)
+    return p, center, np.quantile(null, [0.025, 0.975], axis=0)
+
+
+key = pd.read_csv(tables / "00c_verified_nucleotide_and_PGS_allele_key.csv").set_index(
+    "snp"
+)
+annotation = (
+    pd.read_csv(
+        data / "genotypes/focal_dosages_and_annotations.csv", usecols=["snp", "gene_label"]
+    )
+    .drop_duplicates("snp")
+    .set_index("snp")
+)
+marker = pd.DataFrame(
+    dict(
+        snp=snps,
+        chromosome_class=np.where(is_z, "Z", "Autosomal"),
+        better_memory_allele=key.loc[snps, "verified_better_memory_allele"].to_numpy(),
+        gene_annotation=annotation.loc[snps, "gene_label"].to_numpy(),
+    )
+)
+results, summaries, counts_by_panel = [], [], []
+
+
+def save_test(
+    test,
+    group,
+    scope,
+    reference,
+    window,
+    effect,
+    se=None,
+    raw_p=None,
+    null=None,
+    background_p=None,
+    joint_id=None,
+):
+    d = marker.copy()
+    d = d.assign(
+        test=test,
+        group=group,
+        scope=scope,
+        reference=reference,
+        window=window,
+        effect=effect,
+    )
+    d["se"] = se
+    d["ols_p"] = raw_p
+    d["ols_q"] = bh(raw_p) if raw_p is not None else np.nan
+    n_obs = int((d.ols_q < 0.05).sum()) if raw_p is not None else None
+    n_null = None
+    summary = dict(
+        test=test,
+        group=group,
+        scope=scope,
+        reference=reference,
+        window=window,
+        n_loci=len(snps),
+        n_ols_BH=n_obs,
+        n_matched_nominal=None,
+        n_matched_BH=None,
+    )
+    if null is not None:
+        p, mu, bounds = empirical(effect, null)
+        d["matched_p"] = p
+        d["matched_q"] = bh(p)
+        d["matched_mean"] = mu
+        d["matched_lo"], d["matched_hi"] = bounds
+        summary["n_matched_nominal"] = int((p < 0.05).sum())
+        summary["n_matched_BH"] = int((d.matched_q < 0.05).sum())
+        if background_p is not None:
+            n_null = (bh(background_p) < 0.05).sum(axis=1)
+            summary["BH_count_background_mean"] = float(n_null.mean())
+            summary["BH_count_background_95_lo"], summary["BH_count_background_95_hi"] = (
+                np.quantile(n_null, [0.025, 0.975])
+            )
+            summary["BH_count_empirical_upper_p"] = (1 + np.sum(n_null >= n_obs)) / (
+                len(n_null) + 1
+            )
+            ids = (
+                counts["neutral_set"]
+                if reference == "original"
+                else np.arange(1, len(n_null) + 1)
+            )
+            counts_by_panel.append(
+                pd.DataFrame(
+                    dict(
+                        test=test,
+                        group=group,
+                        scope=scope,
+                        reference=reference,
+                        panel=ids,
+                        n_ols_BH=n_null,
+                    )
+                )
+            )
+    d["joint_id"] = joint_id
+    results.append(d)
+    summaries.append(summary)
+
+
+for m in models:
+    effect, se, _, _ = m["focal"]
+    save_test(
+        m["test"],
+        m["group"],
+        m["scope"],
+        m["reference"],
+        "all_years",
+        effect,
+        se,
+        m["focal_p"],
+        None if m["null"] is None else m["null"][0],
+        m.get("null_p"),
+    )
+
+#Reproduce the corrected elevation result independently from the physical counts
+existing = pd.read_csv(tables / "39_matched_panel_SNP_elevation_tests.csv")
+elev = results[0].set_index("snp").loc[snps]
+ref_focal = existing.query("role == 'focal'").set_index("snp").loc[snps]
+assert np.allclose(elev.effect, -ref_focal.estimate_L_minus_H, atol=1e-12)
+assert np.allclose(elev.ols_q, ref_focal.q, atol=1e-12)
+ref_count = pd.read_csv(tables / "41_differentiation_enrichment_complete_panels.csv").iloc[
+    0
+]
+assert summaries[0]["n_ols_BH"] == ref_count.observed_n_sig
+assert np.isclose(summaries[0]["BH_count_empirical_upper_p"], ref_count.p_upper)
+
+snow_mask = np.isin(years[1:], snowy_years)
+
+
+def snowy_minus_other(y):
+    change = np.diff(y, axis=-2)
+    return change[..., snow_mask, :].mean(axis=-2) - change[..., ~snow_mask, :].mean(
+        axis=-2
+    )
+
+
+for i, group in enumerate(groups):
+    for ref, null in [("original", original_af[:, i])] + (
+        [("tighter_nestling", tight_af)] if i == nest else []
+    ):
+        focal = capture_af[i]
+        save_test(
+            "endpoint_change",
+            str(group),
+            "capture",
+            ref,
+            "2015-2023",
+            focal[-1] - focal[0],
+            null=null[:, -1] - null[:, 0],
+        )
+        for year in snowy_years:
+            j = np.flatnonzero(years == year).item()
+            save_test(
+                "harsh_interval",
+                str(group),
+                "capture",
+                ref,
+                f"{year-1}-{year}",
+                focal[j] - focal[j - 1],
+                null=null[:, j] - null[:, j - 1],
+                joint_id=f"{group}:{ref}",
+            )
+        save_test(
+            "snowiest_minus_other",
+            str(group),
+            "capture",
+            ref,
+            "three_vs_five",
+            snowy_minus_other(focal),
+            null=snowy_minus_other(null),
+        )
+
+data = pd.concat(results, ignore_index=True)
+data["matched_q_across_three_harsh_intervals"] = np.nan
+for _, rows in data.dropna(subset="joint_id").groupby("joint_id"):
+    assert len(rows) == 3 * len(snps)
+    data.loc[rows.index, "matched_q_across_three_harsh_intervals"] = bh(
+        rows.matched_p.to_numpy()
+    )
+data["effect_percentage_points"] = 100 * data.effect
+data["effect_units"] = np.select(
+    [data.test.eq("temporal"), data.test.isin(["april1_snow", "april1_snow_interval"])],
+    ["proportion per year", "proportion per 10 inches"],
+    default="proportion difference",
+)
+data.drop(columns="joint_id").to_csv(out / "snp_level_results.csv", index=False)
+summary = pd.DataFrame(summaries)
+summary.to_csv(out / "snp_test_summary.csv", index=False)
+pd.concat(counts_by_panel, ignore_index=True).to_csv(
+    out / "background_BH_counts.csv", index=False
+)
+print(summary.query("scope == 'capture'").to_string(index=False))
+print("\nMatched BH results")
+print(
+    data[data.matched_q.lt(0.05)][
+        [
+            "test",
+            "group",
+            "reference",
+            "window",
+            "snp",
+            "gene_annotation",
+            "effect",
+            "matched_p",
+            "matched_q",
+            "matched_q_across_three_harsh_intervals",
+        ]
+    ].to_string(index=False)
+)
+
+
+
+rematch_keys = pd.read_csv(run / "winter/rematched_panel_keys.csv.gz")
+slots = rematch_keys.set_index(["panel", "snp"])
+slot_index = pd.MultiIndex.from_product([sorted(rematch_keys.panel.unique()), snps])
+slots = slots.loc[slot_index]
+slot_variant = (
+    (slots.matched_snp + ":" + slots.use_alt.astype(str)).to_numpy().reshape(950, 89)
+)
+snow_design = np.column_stack([np.ones(9), year_c, (depth[nest] - depth[nest].mean()) / 10])
+snow_focal = fit(capture_af[nest], snow_design)[0]
+snow_null = fit(tight_af, snow_design)[0]
+unique_rows = []
+for j, snp in enumerate(snps):
+    _, index = np.unique(slot_variant[:, j], return_index=True)
+    p, mean, bounds = empirical(snow_focal[j], snow_null[index, j])
+    unique_rows.append(
+        dict(
+            snp=snp,
+            n_unique_reference_markers=len(index),
+            matched_unique_p=p,
+            matched_unique_lo=bounds[0],
+            matched_unique_hi=bounds[1],
+        )
+    )
+unique_stats = pd.DataFrame(unique_rows)
+unique_stats["matched_unique_q"] = bh(unique_stats.matched_unique_p.to_numpy())
+unique_stats = unique_stats.merge(marker, on="snp", validate="one_to_one")
+unique_stats.to_csv(out / "snow_unique_reference_sensitivity.csv", index=False)
+
+loo = []
+for omit in years:
+    use = years != omit
+    effect = fit(capture_af[nest, use], snow_design[use])[0]
+    for name, null_y in [
+        ("original", original_af[:, nest]),
+        ("tighter_nestling", tight_af),
+    ]:
+        null = fit(null_y[:, use], snow_design[use])[0]
+        p, mean, bounds = empirical(effect, null)
+        loo.append(
+            marker.assign(
+                reference=name,
+                omitted_year=omit,
+                effect=effect,
+                matched_p=p,
+                matched_q=bh(p),
+            )
+        )
+pd.concat(loo, ignore_index=True).to_csv(out / "snow_leave_one_year_out.csv", index=False)
+
+
+blocks = pd.read_csv(run / "winter/linked_block_options.csv").focal_slots
+dropped = {snp for block in blocks for snp in block.split(";")[1:]}
+representatives = data.query(
+    "test == 'april1_snow' and reference == 'tighter_nestling'"
+).copy()
+representatives = representatives.loc[~representatives.snp.isin(dropped)]
+representatives["q_one_per_linked_block"] = bh(representatives.matched_p.to_numpy())
+representatives.to_csv(out / "snow_linked_block_sensitivity.csv", index=False)
+
+signals = data.query(
+    "test == 'april1_snow' and reference == 'tighter_nestling' and matched_q < .05"
+)
+outcomes = signals[
+    ["snp", "gene_annotation", "effect", "ols_p", "ols_q", "matched_p", "matched_q"]
+].merge(
+    unique_stats[
+        ["snp", "n_unique_reference_markers", "matched_unique_p", "matched_unique_q"]
+    ],
+    on="snp",
+)
+stability = (
+    pd.concat(loo)
+    .query("reference == 'tighter_nestling'")
+    .groupby("snp")
+    .agg(
+        n_year_omissions_retaining_q05=("matched_q", lambda v: int((v < 0.05).sum())),
+        min_leave_out_effect=("effect", "min"),
+        max_leave_out_effect=("effect", "max"),
+    )
+    .reset_index()
+)
+outcomes = outcomes.merge(stability, on="snp")
+outcomes.to_csv(out / "snow_candidate_diagnostics.csv", index=False)
+print("\nSnow candidate diagnostics")
+print(outcomes.to_string(index=False))
+```
+
+Table S9 reports the fitted high-minus-low allele frequency difference in percentage points and the corresponding regression and matched-background results where available. The regression tests whether the elevation coefficient differs from zero. The matched comparison asks whether the difference is unusual relative to background loci. The adjusted values follow the false discovery rate procedure described above ([Berg and Coop, 2014](https://doi.org/10.1371/journal.pgen.1004412) and [Benjamini and Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)).
+
+```{r locus-elevation-table}
+
+local({
+  library(dplyr)
+  library(readr)
+
+  loci <- read_csv("results/snp_frequency/snp_level_results.csv", show_col_types = FALSE)
+  table_s9 <- loci |>
+    filter(test == "elevation",
+           scope %in% c("capture", "full_cohort"),
+           reference %in% c("original", "none", "na") | is.na(reference)) |>
+    select(snp, chromosome_class, better_memory_allele, gene_annotation, scope,
+           effect_percentage_points = effect, ols_p, ols_q, matched_p, matched_q) |>
+    mutate(effect_percentage_points = 100 * effect_percentage_points)
+  write_csv(table_s9, "results/snp_frequency/table_S9_locus_elevation.csv")
+})
+```
+
+## Relatedness within and between elevations
+
+We used archived kinship estimates obtained from genotype likelihoods. To compare within- and between-elevation kinship, we shuffled the elevation labels of individual birds 10,000 times, preserving site sample sizes and keeping the kinship matrix fixed. Permuting individuals preserves the shared identity of birds that appear in multiple pairs, following the same principle used in spatial tests of multilocus genetic structure. We applied the Holm correction across four contrasts at each pruning threshold ([Lipatov et al., 2015](https://doi.org/10.1101/023374), [Smouse and Peakall, 1999](https://doi.org/10.1046/j.1365-2540.1999.00518.x) and [Holm, 1979](https://www.jstor.org/stable/4615733)).
+
+```{r whole-genome-relatedness}
+#Permute elevation labels without changing the pairwise kinship estimates
+local({
+  library(dplyr)
+  library(readr)
+
+  meta <- read.csv("data/relatedness/bird_elevation.csv", colClasses = "character")
+  meta$elevation[meta$elevation == "0"] <- NA_character_
+  pairs <- read.table("data/relatedness/kinship.tsv", header = TRUE) |>
+    mutate(index1 = a + 1L, index2 = b + 1L,
+           bird1 = meta$id[index1], bird2 = meta$id[index2]) |>
+    filter(!is.na(meta$elevation[index1]), !is.na(meta$elevation[index2]))
+
+  #Calculate the four comparisons using the same bird pairs in every shuffle
+  contrasts <- function(elevation, pairs) {
+    a <- elevation[pairs$index1]
+    b <- elevation[pairs$index2]
+    low <- mean(pairs$theta[a == "L" & b == "L"])
+    high <- mean(pairs$theta[a == "H" & b == "H"])
+    between <- mean(pairs$theta[a != b])
+    within <- mean(pairs$theta[a == b])
+    c(within_vs_between = within - between, low_low_vs_low_high = low - between,
+      high_high_vs_low_high = high - between, low_low_vs_high_high = low - high)
+  }
+
+  permute_elevation <- function(pairs, threshold) {
+    retained <- unique(c(pairs$bird1, pairs$bird2))
+    where <- which(meta$id %in% retained)
+    observed <- contrasts(meta$elevation, pairs)
+    null <- replicate(10000, {
+      shuffled <- meta$elevation
+      shuffled[where] <- sample(shuffled[where], replace = FALSE)
+      contrasts(shuffled, pairs)
+    })
+    p <- vapply(seq_along(observed), function(i) {
+      distribution <- null[i, ]
+      center <- mean(distribution)
+      (1 + sum(abs(distribution - center) >= abs(observed[i] - center))) / 10001
+    }, numeric(1))
+    tibble(threshold = threshold, comparison = names(observed),
+           n_individuals = length(retained), n_pairs = nrow(pairs),
+           observed_difference = unname(observed), p_two_sided = p,
+           p_holm = p.adjust(p, method = "holm"))
+  }
+
+  #Remove the bird with the most close relatives first. Break ties by bird ID
+  prune <- function(pairs, threshold) {
+    repeat {
+      close <- filter(pairs, theta >= threshold)
+      if (nrow(close) == 0) break
+      counts <- table(c(close$bird1, close$bird2))
+      remove <- tibble(id = names(counts), n = as.integer(counts)) |>
+        arrange(desc(n), id) |>
+        slice(1)
+      pairs <- filter(pairs, bird1 != remove$id, bird2 != remove$id)
+    }
+    pairs
+  }
+
+  set.seed(123)
+  unfiltered <- permute_elevation(pairs, NA_real_)
+  set.seed(123)
+  sensitivity <- lapply(c(0.125, 0.075), function(threshold) {
+    permute_elevation(prune(pairs, threshold), threshold)
+  })
+  table_s7 <- bind_rows(unfiltered, bind_rows(sensitivity))
+  write_csv(table_s7, "results/relatedness/table_S7_kinship_contrasts.csv")
+  print(table_s7, n = Inf)
+})
+```
+
+## Do elevation-associated genes share Gene Ontology terms?
+
+We used archived Gene Ontology counts to test whether terms were overrepresented among unique human genes mapped from SNPs that passed the elevation regression screen. The one-sided hypergeometric test asks how often a gene list of the same size would overlap a term by at least as much under the specified background. We compared the annotated human background with the genes represented by the tested SNPs and applied the Benjamini–Hochberg adjustment within each adult cohort and GO domain for each background ([Kolberg et al., 2023](https://doi.org/10.1093/nar/gkad347) and [Benjamini and Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)).
+
+```{r go-enrichment}
+#Use the archived GO annotation counts so the same tests can be rerun offline
+local({
+  library(dplyr)
+  library(readr)
+
+  loci <- read_csv("results/snp_frequency/table_S9_locus_elevation.csv", show_col_types = FALSE)
+  #The g:Profiler archive uses a human identifier for each unambiguous symbol match
+  symbols <- read_csv("data/go/symbol_map.csv", show_col_types = FALSE) |>
+    transmute(gene = toupper(incoming),
+              ensembl = if_else(gene == "DDX58", "ENSG00000107201", converted))
+  genes <- loci |>
+    mutate(gene = toupper(gene_annotation)) |>
+    inner_join(symbols, by = "gene") |>
+    filter(grepl("^ENSG", ensembl))
+  hits <- genes |> filter(ols_q < 0.05) |> distinct(scope, ensembl)
+
+  #These snapshots contain the term and overlap counts for the two study backgrounds
+  go_terms <- function(path, background) {
+    archive <- jsonlite::fromJSON(path)
+    terms <- archive[["result"]] |>
+      select(query, source, native, name, intersection_size, term_size,
+             effective_domain_size, query_size)
+    terms |>
+      mutate(background = background,
+             p = phyper(intersection_size - 1L, term_size,
+                        effective_domain_size - term_size, query_size,
+                        lower.tail = FALSE)) |>
+      group_by(query, source) |>
+      mutate(fdr_p = p.adjust(p, method = "BH")) |>
+      ungroup()
+  }
+
+  enrichment <- bind_rows(
+    go_terms("data/go/human_genome.json", "Human GO background"),
+    go_terms("data/go/tested_candidates.json", "Tested candidate genes")
+  )
+  gene_counts <- hits |> count(scope, name = "mapped_genes")
+  snp_counts <- loci |> filter(ols_q < 0.05) |> count(scope, name = "snps")
+  table_s8 <- enrichment |>
+    summarise(min_fdr_p = min(fdr_p), significant_terms = sum(fdr_p < 0.05),
+              .by = c(query, background)) |>
+    left_join(gene_counts, by = c("query" = "scope")) |>
+    left_join(snp_counts, by = c("query" = "scope"))
+  write_csv(enrichment, "results/go/GO_term_results.csv")
+  write_csv(hits, "results/go/GO_query_genes.csv")
+  write_csv(table_s8, "results/go/table_S8_enrichment_summary.csv")
+  print(table_s8)
+})
+```
+
+## Do parental genotypes predict offspring PGS?
+
+We linked the existing genetic parentage assignments from this population to the target capture records. For provisional assignments, we shortlisted adults by kinship and ranked candidates by the rate of opposing homozygotes at background SNPs, since a parent and offspring should share an allele at each autosomal locus. We used the existing assignments to calibrate the maximum mismatch rate and the minimum gap between the best and next candidate, then evaluated the rule by holding out one year at a time. We also checked Mendelian compatibility in the resulting trios ([Branch et al., 2026](https://elifesciences.org/reviewed-preprints/110905), [Manichaikul et al., 2010](https://doi.org/10.1093/bioinformatics/btq559) and [Huisman, 2017](https://doi.org/10.1111/1755-0998.12665)).
+
+```{python link-parentage}
+#Link published genetic parents to the target capture birds and screen provisional parent assignments
+import os
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+p, pub, old, out = (
+    Path("data"),
+    Path("data/parentage"),
+    Path("results/kinship"),
+    Path("results/parentage"),
+)
+c = Path("results/core")
+t = c / "tables"
+out.mkdir(parents=True, exist_ok=True)
+
+
+def read(path):
+    return pd.read_csv(path, dtype={"genotype_id": str})
+
+
+meta = read(t / "10_source_qualified_individual_year_metadata.csv")
+cross = read(t / "30a_identity_crosswalk.csv").set_index("genotype_id")
+meta["bird"] = meta.genotype_id.map(cross.Dryad_BirdID_clean).fillna(meta.BirdID)
+meta["band"] = meta.SilverBand.str.replace(r"\D", "", regex=True)
+ambiguous = {"H777", "21H19"}
+nest = meta.query("life_stage == 'Nestling'").copy()
+nest = nest[~nest.genotype_id.isin(ambiguous)]
+assert not nest.duplicated(["band", "Year"]).any()
+adult = meta.query("life_stage == 'Adult'").copy()
+adult["age"] = pd.to_numeric(adult.Age, errors="coerce")
+adult = adult[~adult.genotype_id.isin(ambiguous) & adult.Sex.isin(["F", "M"])]
+assert not adult.duplicated(["bird", "Year"]).any()
+assert not adult.duplicated(["genotype_id", "Year"]).any()
+adult.to_csv(out / "adult_parent_pool.csv", index=False)
+ped = read(pub / "MOCH_paternity_offspring_level_pub.csv").rename(
+    columns={
+        "Mother.ID": "mother_bird",
+        "Candidate.father.ID": "father_bird",
+        "Social.father": "social_father_bird",
+        "NEST.ID": "nest_id",
+    }
+)
+ped["band"] = ped["Offspring.ID"].str.replace(r"\D", "", regex=True)
+ped["site"] = ped.Elevation.map({"High": "H", "Low": "L"})
+assert not ped.duplicated(["band", "Year"]).any()
+ped["paternity_label_conflict"] = ped.EPY.eq("Y") != ped.father_bird.ne(
+    ped.social_father_bird
+)
+ped = ped.merge(
+    nest[["band", "Year", "Elevation", "genotype_id", "Sex"]].rename(
+        columns={
+            "genotype_id": "child_genotype",
+            "Elevation": "child_site",
+            "Sex": "child_sex",
+        }
+    ),
+    on=["band", "Year"],
+    how="left",
+    validate="one_to_one",
+)
+assert ped.loc[ped.child_site.notna(), "site"].eq(ped.child_site.dropna()).all()
+for role in ["mother", "father", "social_father"]:
+    ped = ped.merge(
+        adult[["Year", "bird", "genotype_id", "Sex", "Elevation"]].rename(
+            columns={
+                "bird": role + "_bird",
+                "genotype_id": role + "_genotype",
+                "Sex": role + "_sex",
+                "Elevation": role + "_site",
+            }
+        ),
+        on=["Year", role + "_bird"],
+        how="left",
+        validate="many_to_one",
+    )
+    resolved = adult[["bird", "genotype_id", "Sex"]].dropna().drop_duplicates()
+    resolved = resolved[~resolved.bird.duplicated(keep=False)].set_index("bird")
+    expected_sex = "F" if role == "mother" else "M"
+    field = role + "_genotype"
+    ped[role + "_fallback_sex_conflict"] = ped[field].isna() & ped[role + "_bird"].isin(
+        resolved.index[resolved.Sex.ne(expected_sex)]
+    )
+    resolved = resolved[resolved.Sex.eq(expected_sex)]
+    same_year = ped[field].notna()
+    ped[field] = ped[field].fillna(ped[role + "_bird"].map(resolved.genotype_id))
+    ped[role + "_sex"] = ped[role + "_sex"].fillna(ped[role + "_bird"].map(resolved.Sex))
+    ped[role + "_genotype_link"] = np.select(
+        [same_year, ped[field].notna()],
+        ["same-year", "other-year genotype"],
+        default="unlinked",
+    )
+    assert ped[role + "_sex"].dropna().eq("F" if role == "mother" else "M").all()
+raw_nest = pd.read_csv(p / "metadata/nestling_records.csv", encoding="latin1", dtype=str)
+raw_nest["band"] = raw_nest.ID.str.replace(r"\D", "", regex=True)
+raw_nest["Year"] = pd.to_numeric(raw_nest.Year, errors="coerce")
+nests = raw_nest[["band", "Year", "NEST.ID"]].dropna().drop_duplicates()
+nests = nests[~nests.duplicated(["band", "Year"], keep=False)]
+nest = nest.merge(nests, on=["band", "Year"], how="left", validate="one_to_one")
+ped.to_csv(out / "published_offspring_links.csv", index=False)
+
+# Compare the high-elevation nestlings to all genotyped adults of either
+# elevation in the hatch year. Background SNPs are independent of the PGS panel.
+key = read(old / "kinship_marker_audit.csv").query("nearest_focal_distance_bp > 100000")
+cache = np.load(c / "inputs/neutral_genotype_cache.npz")
+mp = read(t / "00_capture_sample_mapping.csv").dropna(subset=["genotype_id"])
+assert mp.genotype_id.is_unique
+assert np.array_equal(cache["samples"][mp.column_index], mp.raw_sample)
+ix = pd.Index(cache["sites"]).get_indexer(key.snp_id)
+assert (ix >= 0).all()
+g = cache["dosage"][np.ix_(ix, mp.column_index)].T
+gidx = {s: i for i, s in enumerate(mp.genotype_id)}
+usable = set(mp.loc[(g >= 0).mean(1) >= 0.90, "genotype_id"])
+pair = read(old / "kinship_all_pairs.csv.gz")
+pair = pd.concat(
+    [pair, pair.rename(columns={"id1": "id2", "id2": "id1"})], ignore_index=True
+)
+pair = pair[
+    pair.passes_overlap & pair.id1.isin(nest.genotype_id) & pair.king.between(0.13, 0.34)
+]
+pair = pair.merge(
+    nest[["genotype_id", "Year", "band", "NEST.ID"]].rename(columns={"genotype_id": "id1"}),
+    on="id1",
+)
+pair = pair.merge(
+    adult[["genotype_id", "Year", "Sex", "bird", "Elevation", "Active_breeding"]].rename(
+        columns={"genotype_id": "id2"}
+    ),
+    on=["id2", "Year"],
+)
+truth = ped[ped.child_genotype.notna()].set_index("child_genotype")
+pair["published_parent"] = np.where(
+    pair.Sex.eq("F"), pair.id1.map(truth.mother_bird), pair.id1.map(truth.father_bird)
+)
+pair["correct_published"] = pair.bird.eq(pair.published_parent)
+hg = []
+for r in pair.itertuples():
+    a, b = g[gidx[r.id1]], g[gidx[r.id2]]
+    hom = ((a == 0) | (a == 2)) & ((b == 0) | (b == 2))
+    hg.append(np.count_nonzero(hom & (a != b)) / hom.sum())
+pair["hgmr"] = hg
+pair.to_csv(out / "genomic_parent_candidates.csv", index=False)
+
+
+def call(year, threshold, gap):
+    d = pair[pair.Year == year].sort_values(
+        ["id1", "Sex", "hgmr", "king"], ascending=[True, True, True, False]
+    )
+    grp = d.groupby(["id1", "Sex"])
+    best = d[grp.cumcount() == 0].copy()
+    second = d[grp.cumcount() == 1].set_index(["id1", "Sex"]).hgmr
+    idx = pd.MultiIndex.from_frame(best[["id1", "Sex"]])
+    best["margin"] = second.reindex(idx).fillna(np.inf).to_numpy() - best.hgmr
+    return best[(best.hgmr <= threshold) & (best.margin >= gap)]
+
+
+
+published = sorted(truth.Year.unique())
+fits = []
+
+
+def tune(train):
+    top = pd.concat([call(y, np.inf, 0) for y in train]).dropna(subset=["published_parent"])
+    candidates = []
+    for threshold in np.arange(0.003, 0.031, 0.0005):
+        for gap in [0.0005, 0.001, 0.0015, 0.002, 0.003, 0.004]:
+            hit = top[(top.hgmr <= threshold) & (top.margin >= gap)]
+            good = int(hit.correct_published.sum())
+            wrong = len(hit) - good
+            if len(hit) and wrong / len(hit) <= 0.01:
+                candidates.append((good, -wrong, -threshold, gap))
+    if not candidates:
+        raise RuntimeError("No rule passed parentage calibration")
+    good, wrong, t, gap = max(candidates)
+    return -t, gap, good, -wrong
+
+
+benchmark = []
+for year in published:
+    threshold, gap, good, wrong = tune([y for y in published if y != year])
+    predicted = call(year, threshold, gap)
+    predicted = predicted[predicted.id1.isin(truth.index)].copy()
+    reference = truth[truth.Year == year]
+    for sex, role in [("F", "mother"), ("M", "father")]:
+        matched = predicted[predicted.Sex == sex]
+        actual = reference[role + "_genotype"]
+        pool_n = int(
+            actual.isin(usable & set(adult.loc[adult.Year == year, "genotype_id"])).sum()
+        )
+        benchmark.append(
+            (
+                year,
+                sex,
+                threshold,
+                gap,
+                len(reference),
+                pool_n,
+                len(matched),
+                int(matched.correct_published.sum()),
+                int((~matched.correct_published).sum()),
+            )
+        )
+pd.DataFrame(
+    benchmark,
+    columns=[
+        "holdout_year",
+        "sex",
+        "max_HGMR",
+        "min_margin",
+        "known_parent_links",
+        "parent_genotype_available",
+        "called",
+        "correct",
+        "incorrect",
+    ],
+).to_csv(out / "parentage_held_year_validation.csv", index=False)
+threshold, gap, _, _ = tune(published)
+called = pd.concat([call(y, threshold, gap) for y in sorted(nest.Year.unique())])
+called.to_csv(out / "genomic_parent_links.csv", index=False)
+pd.DataFrame([{"max_HGMR": threshold, "min_margin": gap}]).to_csv(
+    out / "parentage_operating_rule.csv", index=False
+)
+
+
+#Background Mendelian incompatibility flags for paired candidate trios
+def mendel(child, mother, father):
+    a, b, d = (g[gidx[x]] for x in (child, mother, father))
+    use = (a >= 0) & (b >= 0) & (d >= 0)
+    a, b, d = a[use], b[use], d[use]
+    return len(a), np.mean(
+        (a < (b == 2).astype(int) + (d == 2)) | (a > (b > 0).astype(int) + (d > 0))
+    )
+
+
+wide = called.pivot(
+    index=["id1", "Year", "band"], columns="Sex", values="id2"
+).reset_index()
+wide = wide.rename(
+    columns={"id1": "child_genotype", "F": "mother_genotype", "M": "father_genotype"}
+)
+wide = wide.merge(
+    nest[["genotype_id", "Sex", "NEST.ID"]].rename(
+        columns={"genotype_id": "child_genotype", "Sex": "child_sex", "NEST.ID": "nest_id"}
+    ),
+    on="child_genotype",
+)
+for label, d in [("published", ped), ("inferred", wide)]:
+    d = d.dropna(subset=["child_genotype", "mother_genotype", "father_genotype"]).copy()
+    d = d[
+        d[["child_genotype", "mother_genotype", "father_genotype"]].isin(usable).all(axis=1)
+    ].copy()
+    d[["trio_joint", "trio_incompatibility"]] = [
+        mendel(r.child_genotype, r.mother_genotype, r.father_genotype)
+        for r in d.itertuples()
+    ]
+    d.to_csv(out / f"{label}_background_trio_checks.csv", index=False)
+wide.to_csv(out / "inferred_offspring_links.csv", index=False)
+print(pd.read_csv(out / "parentage_held_year_validation.csv").to_string(index=False))
+print("Operating thresholds", threshold, gap)
+print(called.groupby(["Year", "Sex"]).size().unstack())
+
+
+
+social = read(pub / "Cognition and breeding performance_brood_pub.csv").rename(
+    columns={
+        "YEAR": "Year",
+        "NEST.ID": "nest_id",
+        "F.ID": "social_mother",
+        "M.ID": "social_sire",
+    }
+)
+social = social[
+    ["Year", "nest_id", "social_mother", "social_sire", "BROOD", "CLUTCH"]
+].drop_duplicates()
+assert not social.duplicated(["Year", "nest_id"]).any()
+social_nests = nest.merge(
+    social, left_on=["Year", "NEST.ID"], right_on=["Year", "nest_id"], how="left"
+)
+social_nests.to_csv(out / "nestling_social_parent_links.csv", index=False)
+scheck = called.merge(
+    social, left_on=["Year", "NEST.ID"], right_on=["Year", "nest_id"], how="left"
+)
+scheck["observed_social_parent"] = np.where(
+    scheck.Sex.eq("F"), scheck.social_mother, scheck.social_sire
+)
+scheck["matches_social"] = scheck.bird.eq(scheck.observed_social_parent)
+scheck.to_csv(out / "genomic_vs_social_parentage.csv", index=False)
+```
+
+We compared each offspring's observed PGS with its expectation under Mendelian inheritance at the same scored loci. For autosomes, the expected dosage was the mean of the parental dosages. The Z chromosome expectation accounted for daughters inheriting their Z from their father and sons inheriting one Z from each parent. The comparison follows the midparent expectation used in polygenic transmission studies. We summarized the deviations by giving equal weight to offspring or to parental pairs and calculated percentile bootstrap intervals for both summaries ([Weiner et al., 2017](https://doi.org/10.1038/ng.3863), [Sebastianelli et al., 2024](https://doi.org/10.1038/s41467-024-47305-5) and [Efron, 1979](https://doi.org/10.1214/aos/1176344552)).
+
+```{python offspring-pgs}
+#Calculate the expected score from the parental genotypes and bootstrap differences across offspring
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+root = Path("results/core")
+out = Path("results/parentage")
+f = np.load(root / "corrected_focal_matrices.npz")
+idx = {sid: i for i, sid in enumerate(f["ids"])}
+z = np.char.startswith(f["snps"], "ChrZ")
+strict = f["strict_keep"]
+b = f["beta"]
+D = f["effect_dosage"]
+P = f["physical_effect_dosage"]
+rng = np.random.default_rng(20261105)
+
+published = pd.read_csv(out / "published_offspring_links.csv", dtype=str)
+pcheck = pd.read_csv(
+    out / "published_background_trio_checks.csv", dtype={"child_genotype": str}
+)
+published = published.merge(
+    pcheck[["child_genotype", "trio_incompatibility"]],
+    on="child_genotype",
+    how="left",
+    validate="many_to_one",
+)
+inferred = pd.read_csv(
+    out / "inferred_background_trio_checks.csv", dtype={"child_genotype": str}
+)
+inferred = inferred[~inferred.Year.isin([2018, 2020, 2021])].copy()
+pd.DataFrame(
+    [
+        {"dataset": "published", "background_validation_cutoff": 0.06},
+        {"dataset": "inferred", "background_validation_cutoff": 0.05},
+    ]
+).to_csv(out / "transmission_qc_settings.csv", index=False)
+
+rows = []
+for origin, table in [("published", published), ("inferred", inferred)]:
+    for r in table.dropna(
+        subset=["child_genotype", "mother_genotype", "father_genotype"]
+    ).itertuples():
+        if getattr(r, "paternity_label_conflict", "False") == "True":
+            continue
+        if np.isfinite(r.trio_incompatibility) and r.trio_incompatibility > (
+            0.06 if origin == "published" else 0.05
+        ):
+            continue
+        i, j, k = [idx[x] for x in [r.child_genotype, r.mother_genotype, r.father_genotype]]
+        assert f["sex"][j] == "F" and f["sex"][k] == "M"
+        expected = (D[j] + D[k]) / 2
+        low = (P[j] == 2).astype(float) + (P[k] == 2)
+        high = (P[j] > 0).astype(float) + (P[k] > 0)
+        if f["sex"][i] == "F":
+            expected[z] = D[k, z]
+            low[z] = P[k, z] == 2
+            high[z] = P[k, z] > 0
+        elif f["sex"][i] == "M":
+            low[z] = P[j, z] + (P[k, z] == 2)
+            high[z] = P[j, z] + (P[k, z] > 0)
+        compatibility = (P[i] >= low) & (P[i] <= high)
+        for score, mask, min_loci in [
+            ("Autosomal", ~z, 70),
+            ("ChrZ", z & strict, 6),
+            ("Combined", strict, 76),
+        ]:
+            jointly = mask & np.isfinite(D[[i, j, k]]).all(axis=0)
+            if score == "Combined" and (
+                np.sum(jointly & z) < 6 or np.sum(jointly & ~z) < 70
+            ):
+                continue
+            if jointly.sum() < min_loci:
+                continue
+            for rule, use in [
+                ("jointly_called", jointly),
+                ("compatible_only", jointly & compatibility),
+            ]:
+                if use.sum() < min_loci:
+                    continue
+                
+                denom = np.abs(b[use]).sum()
+                obs = D[i, use] @ b[use] / denom
+                pred = expected[use] @ b[use] / denom
+                rows.append(
+                    dict(
+                        origin=origin,
+                        year=int(r.Year),
+                        site=getattr(r, "site", "H"),
+                        nest_id=r.nest_id,
+                        child=r.child_genotype,
+                        mother=r.mother_genotype,
+                        father=r.father_genotype,
+                        score=score,
+                        rule=rule,
+                        n_loci=int(use.sum()),
+                        n_incompatible=int(np.sum(jointly & ~compatibility)),
+                        observed=obs,
+                        expected=pred,
+                        residual=obs - pred,
+                    )
+                )
+trans = pd.DataFrame(rows)
+trans.to_csv(out / "family_transmission_scores.csv", index=False)
+res = []
+for (origin, score, rule), q in trans.groupby(["origin", "score", "rule"]):
+    for weighting in ["child", "family"]:
+        group = (
+            q.residual
+            if weighting == "child"
+            else q.groupby(["mother", "father"]).residual.mean()
+        )
+        y = group.to_numpy()
+        if len(y) < 4:
+            continue
+        signs = rng.integers(0, 2, (100000, len(y)), dtype=np.int8) * 2 - 1
+        null = (signs @ y) / len(y)
+        boot = rng.choice(y, (20000, len(y)), replace=True).mean(1)
+        res.append(
+            dict(
+                origin=origin,
+                score=score,
+                rule=rule,
+                weighting=weighting,
+                n_children=len(q),
+                n_units=len(y),
+                mean_residual=y.mean(),
+                bootstrap_lo=np.quantile(boot, 0.025),
+                bootstrap_hi=np.quantile(boot, 0.975),
+                p_sign=(1 + sum(abs(null) >= abs(y.mean()) - 1e-12)) / (1 + len(null)),
+            )
+        )
+pd.DataFrame(res).to_csv(out / "family_transmission_tests.csv", index=False)
+```
+
+## Make the supplementary tables
+
+This chunk pulls the estimates and tests computed earlier into Tables S1 through S9 and converts the snow measurements and slopes to meters. The matched-panel comparisons and genome-wide differentiation estimates can be traced to the preceding analyses and their methodological references ([Berg and Coop, 2014](https://doi.org/10.1371/journal.pgen.1004412) and [Bhatia et al., 2013](https://doi.org/10.1101/gr.154831.113)).
+
+```{r supplementary-tables}
+#Gather the values reported in Tables S1 to S9 and keep the units used in the manuscript
+local({
+  library(dplyr)
+  library(readr)
+  library(tidyr)
+
+  dir.create("results/supplementary_tables", showWarnings = FALSE)
+
+  #Counts before and after score filtering. Snow depths are in meters in the supplement
+  raw <- read_csv("results/core/tables/10_source_qualified_individual_year_metadata.csv",
+                  show_col_types = FALSE)
+  annual <- read_csv("results/core/tables/14_annual_scores.csv", show_col_types = FALSE)
+  snow <- read_csv("data/environment/april1_snow_depth.csv", show_col_types = FALSE)
+  table_s1 <- raw |>
+    count(Year, analysis_group, name = "records") |>
+    left_join(annual |> filter(version == "strict_Z_imputed", chromosome_class == "Combined") |>
+                select(Year, analysis_group, scored_records = n),
+              by = c("Year", "analysis_group")) |>
+    pivot_wider(names_from = analysis_group, values_from = c(records, scored_records)) |>
+    left_join(snow |> transmute(Year, Elevation, snow_m = april1_snow_depth * 0.0254) |>
+                distinct() |> pivot_wider(names_from = Elevation, values_from = snow_m,
+                                          names_prefix = "snow_m_"), by = "Year") |>
+    arrange(Year)
+  write_csv(table_s1, "results/supplementary_tables/Table_S1_sample_counts_and_snow.csv")
+  file.copy("data/environment/snow_stations.csv",
+            "results/supplementary_tables/Table_S1b_snow_stations.csv", overwrite = TRUE)
+
+  #Each column compares the observed value with the indicated matched panels
+  design <- c(original_950 = "original", cohort_call_LD_rematched_max_AF_0.01 = "closer")
+  table_s2 <- read_csv("results/winter/median_panel_matching_diagnostics.csv",
+                       show_col_types = FALSE) |>
+    mutate(panel_design = unname(design[panel_design]))
+  write_csv(table_s2, "results/supplementary_tables/Table_S2_matching.csv")
+
+  trends <- read_csv("results/trends_and_elevation/nine_year_PGS_matched_trends.csv",
+                     show_col_types = FALSE)
+  year_test <- trends |>
+    mutate(panel_design = sub("_unweighted_annual$", "", design)) |>
+    filter(score == "Combined", group == "high_nestling",
+           grepl("unweighted", design)) |>
+    transmute(statistic = "PGS slope per year", panel_design,
+              estimate = observed, p = empirical_p)
+  winter_tests <- read_csv("results/winter/nestling_winter_matching_results.csv",
+                           show_col_types = FALSE) |>
+    filter(metric %in% c("signed_snowiest_minus_other", "absolute_snowiest_minus_other",
+                         "signed_snowiest_minus_other_per_within_year_SD")) |>
+    transmute(statistic = metric, panel_design, estimate = observed, p)
+  snow_tests <- read_csv("results/drift_and_snow/April1_snow_depth_models.csv",
+                         show_col_types = FALSE) |>
+    filter(group == "high_nestling", score == "Combined",
+           scope %in% c("capture_original", "capture_rematched")) |>
+    transmute(statistic = paste(kind, "snow slope per meter"),
+              panel_design = if_else(scope == "capture_original",
+                                     "original_950", "cohort_call_LD_rematched_max_AF_0.01"),
+              estimate = slope_per_inch / 0.0254, p = matched_P)
+  table_s3 <- bind_rows(year_test, winter_tests, snow_tests) |>
+    mutate(panel_design = unname(design[panel_design])) |>
+    pivot_wider(names_from = panel_design, values_from = c(estimate, p))
+  write_csv(table_s3, "results/supplementary_tables/Table_S3_PGS_tests.csv")
+
+  table_s4 <- read_csv("results/sensitivity/pooled_leave_year_out.csv", show_col_types = FALSE)
+  table_s5 <- read_csv("results/sensitivity/interval_multiplicity.csv", show_col_types = FALSE) |>
+    filter(group == "high_nestling") |>
+    select(ending_year, effect, p_matched, p_max_8)
+  table_s6 <- read_csv("results/sensitivity/kinship_original_weight_checks.csv",
+                       show_col_types = FALSE) |>
+    mutate(effect = if_else(grepl("snow per", test), effect / 0.254, effect))
+  table_s7a <- read_csv("results/trends_and_elevation/adult_background_fst.csv",
+                        show_col_types = FALSE) |>
+    filter(scope %in% c("unique_adults", "first_degree_pruned"))
+  write_csv(table_s4, "results/supplementary_tables/Table_S4_selection_leave_one_out.csv")
+  write_csv(table_s5, "results/supplementary_tables/Table_S5_winter_intervals.csv")
+  write_csv(table_s6, "results/supplementary_tables/Table_S6_kinship_sensitivity.csv")
+  write_csv(table_s7a, "results/supplementary_tables/Table_S7a_autosomal_FST.csv")
+  file.copy("results/relatedness/table_S7_kinship_contrasts.csv",
+            "results/supplementary_tables/Table_S7b_kinship_contrasts.csv", overwrite = TRUE)
+  file.copy("results/go/table_S8_enrichment_summary.csv",
+            "results/supplementary_tables/Table_S8_GO_enrichment.csv", overwrite = TRUE)
+  file.copy("results/snp_frequency/table_S9_locus_elevation.csv",
+            "results/supplementary_tables/Table_S9_elevation_SNPs.csv", overwrite = TRUE)
+})
+```
+
+## Make the manuscript and supplementary figures
+
+These figures display the results from the preceding analyses. The PGS panels show the observed changes alongside matched genomic expectations, the selection panels summarize estimates from the allele frequency trajectories, and the drift panels show results from simulations with overlapping generations ([Berg and Coop, 2014](https://doi.org/10.1371/journal.pgen.1004412), [Taus et al., 2017](https://doi.org/10.1093/molbev/msx225) and [Waples and Yokota, 2007](https://doi.org/10.1534/genetics.106.065300)).
+
+```{r main-and-supplementary-figures}
+#Plot the cohort scores, winter comparisons and supplementary results
+local({
+  tables <- "results/core/tables"
+  workspace <- "results"
+  destination <- "results/figures"
+  suppressPackageStartupMessages({
+    library(ggplot2)
+    library(patchwork)
+  })
+  read_table <- function(name) read.csv(file.path(tables, name), check.names = FALSE)
+  read_update <- function(folder, name) {
+    read.csv(file.path(workspace, folder, name), check.names = FALSE)
+  }
+  save_figure <- function(plot, name, width, height) {
+    plot <- plot + plot_annotation(tag_levels = "A") &
+      theme(plot.tag = element_text(family = figure_font, face = "bold", size = 12))
+    ggsave(file.path(destination, paste0(name, ".png")), plot, device = ragg::agg_png,
+           width = width, height = height, dpi = 600, bg = "white")
+    ggsave(file.path(destination, paste0(name, ".pdf")), plot, device = cairo_pdf,
+           width = width, height = height, bg = "white")
+  }
+
+  ink <- "#24292E"
+  blue <- "#55AACC"
+  red <- "#CC6677"
+  green <- "#117733"
+  gray <- "#858585"
+  zero <- "#AAAAAA"
+  snow_yellow <- "#F8E7A3"
+  group_labels <- c(adult_low = "Low adults", adult_high = "High adults",
+                    high_nestling = "High nestlings")
+  group_colors <- setNames(c(green, red, blue), group_labels)
+  full_group <- c(adult_high = "High-elevation adults", adult_low = "Low-elevation adults",
+                  high_nestling = "High-elevation nestlings")
+  score_labels <- c(Autosomal = "Autosomal", ChrZ = "Z-linked", Combined = "Combined")
+  as_group <- function(x) factor(group_labels[x], levels = unname(group_labels))
+  scale_year <- function(years = 2015:2023) {
+    scale_x_continuous(breaks = years, labels = function(x) paste0("\u2019", x %% 100),
+                       expand = expansion(add = 0.46))
+  }
+  figure_font <- "Arial"
+  theme_set(theme_classic(base_size = 10, base_family = figure_font) +
+              theme(axis.title = element_text(color = ink, size = 10),
+                    axis.text = element_text(color = ink, size = 9),
+                    axis.line = element_line(linewidth = 0.38, colour = ink),
+                    axis.ticks = element_line(linewidth = 0.32, colour = ink),
+                    legend.position = "bottom",
+                    legend.title = element_text(size = 9),
+                    legend.text = element_text(size = 9),
+                    plot.caption = element_text(size = 7),
+                    legend.key.width = grid::unit(11, "pt"),
+                    strip.background = element_blank(),
+                    strip.text = element_text(face = "bold", size = 9)))
+  zero_line <- function() geom_hline(yintercept = 0, linewidth = .35, color = zero, linetype = 2)
+
+  annual <- subset(read_table("14_annual_scores.csv"),
+                   version == "strict_Z_imputed" & chromosome_class == "Combined")
+  annual$group <- as_group(annual$analysis_group)
+  snow <- subset(read_table("49_snow_depth_and_PGS_interval_context.csv"),
+                 version == "strict_Z_imputed" & chromosome_class == "Combined" &
+                   analysis_group %in% c("adult_high", "adult_low"))
+  snow$site <- factor(ifelse(snow$analysis_group == "adult_high", "High elevation", "Low elevation"),
+                      levels = c("High elevation", "Low elevation"))
+  high_snow <- subset(snow, analysis_group == "adult_high" & Year > 2015)
+  snowy <- sort(head(high_snow$Year[order(high_snow$april1_snow_depth, decreasing = TRUE)], 3))
+  stopifnot(nrow(annual) == 27, nrow(snow) == 18, sum(annual$n) == 2023,
+            identical(as.integer(snowy), c(2017L, 2019L, 2023L)))
+
+  source_image <- png::readPNG("data/artwork/manuscript_map_source.png")
+  map <- source_image[34:556, 100:676, , drop = FALSE]
+  diagram <- png::readPNG("data/artwork/elevation_diagram.png")
+  diagram <- diagram[seq.int(round(.045 * nrow(diagram)), round(.907 * nrow(diagram))),
+                     seq.int(round(.021 * ncol(diagram)), round(.873 * ncol(diagram))), , drop = FALSE]
+  art_panel <- function(img, scale = 1) {
+    width <- scale * min(1, ncol(img) / nrow(img))
+    height <- scale * min(1, nrow(img) / ncol(img))
+    wrap_elements(full = grid::rasterGrob(img, width = grid::unit(width, "snpc"),
+                                         height = grid::unit(height, "snpc"), interpolate = TRUE))
+  }
+  map_plot <- art_panel(map, .99)
+  diagram_plot <- art_panel(diagram, 1.02)
+  meters_per_inch <- 0.0254
+  snow_axis_factor <- 1.15 / meters_per_inch
+  highlights <- data.frame(year = snowy)
+  counts_plot <- ggplot(annual, aes(Year, n, fill = group)) +
+    geom_rect(data = highlights, aes(xmin = year - .46, xmax = year + .46),
+              ymin = -Inf, ymax = Inf, inherit.aes = FALSE, fill = snow_yellow) +
+    geom_col(width = .68) +
+    geom_line(data = snow, aes(Year, april1_snow_depth * meters_per_inch * snow_axis_factor, linetype = site),
+              inherit.aes = FALSE, color = ink, linewidth = .72) +
+    geom_point(data = snow, aes(Year, april1_snow_depth * meters_per_inch * snow_axis_factor, shape = site),
+               inherit.aes = FALSE, color = ink, fill = ink, size = 1.9, stroke = .44) +
+    scale_fill_manual(values = group_colors, guide = guide_legend(nrow = 1, order = 1)) +
+    scale_linetype_manual(values = c("solid", "dashed"), labels = c("High-elevation snow", "Low-elevation snow"),
+                          guide = guide_legend(nrow = 1, order = 2)) +
+    scale_shape_manual(values = c(21, 24), labels = c("High-elevation snow", "Low-elevation snow"),
+                       guide = guide_legend(nrow = 1, order = 2)) +
+    scale_year() +
+    scale_y_continuous(breaks = seq(0, 300, by = 100), expand = expansion(mult = c(0, .06)),
+                       sec.axis = sec_axis(~ . / snow_axis_factor, breaks = seq(0, 6, by = 1),
+                                           name = "April 1 snow depth (m)")) +
+    labs(y = "Individual-year records", x = "Year", fill = NULL, shape = NULL, linetype = NULL) +
+    theme(axis.title.y.right = element_text(margin = margin(l = 2)),
+          legend.box = "horizontal", legend.spacing.y = grid::unit(0, "pt"),
+          legend.box.spacing = grid::unit(2, "pt"),
+          legend.margin = margin(t = 0, b = 0))
+
+  winter_folder <- "winter"
+  elev_folder <- "trends_and_elevation"
+  drift_folder <- "drift_and_snow"
+  rematched <- "cohort_call_LD_rematched_max_AF_0.01"
+  means <- read_update(winter_folder, "nestling_panel_annual_means.csv")
+  winter <- read_update(winter_folder, "nestling_winter_matching_results.csv")
+  trends <- read_update(elev_folder, "nine_year_PGS_matched_trends.csv")
+  drift <- read_update(drift_folder, "age_structured_drift_results.csv")
+  benchmark <- read_update(drift_folder, "age_structured_background_benchmark.csv")
+  background <- subset(read_update(elev_folder, "background_temporal_drift_benchmark.csv"),
+                       start == 2015 & end == 2023)
+  same <- subset(read_table("20_same_sample_focal_neutral_annual_scores.csv"),
+                 chromosome_class == "Combined" & analysis_group == "high_nestling")
+  stopifnot(all(tapply(same$focal_mean, same$Year, function(x) diff(range(x))) < 1e-10))
+  focal <- same[!duplicated(same$Year), c("Year", "n", "focal_mean")]
+  focal <- focal[order(focal$Year), ]
+  original_matrix <- as.matrix(subset(means, panel_design == "original_950")[as.character(focal$Year)])
+  tight_matrix <- as.matrix(subset(means, panel_design == rematched)[as.character(focal$Year)])
+  stopifnot(nrow(focal) == 9, nrow(original_matrix) == 950, nrow(tight_matrix) == 950)
+  baseline <- focal$Year - mean(focal$Year)
+  slopes <- function(m) as.vector(m %*% baseline / sum(baseline^2))
+  focal_slope <- slopes(matrix(focal$focal_mean, nrow = 1))
+  annual_trends <- subset(trends, score == "Combined" & grepl("unweighted", design))
+  stopifnot(nrow(annual_trends) == 2, all(abs(annual_trends$observed - focal_slope) < 1e-7))
+
+  centered <- sweep(tight_matrix, 1, tight_matrix[, 1], "-")
+  reference <- data.frame(Year = focal$Year, null_mean = colMeans(centered),
+                       lo = apply(centered, 2, quantile, .025),
+                       hi = apply(centered, 2, quantile, .975))
+  focal$change <- focal$focal_mean - focal$focal_mean[1]
+  trajectory <- ggplot(focal, aes(Year, change)) +
+    geom_errorbar(data = reference, aes(x = Year, ymin = lo, ymax = hi),
+                  inherit.aes = FALSE, width = .16, linewidth = .5, color = gray) +
+    geom_line(data = reference, aes(y = null_mean, color = "Rematched reference"),
+              linewidth = .5, linetype = 2) +
+    geom_line(aes(color = "Observed PGS"), linewidth = .8) +
+    geom_point(color = blue, size = 2) +
+    scale_color_manual(values = c("Observed PGS" = blue, "Rematched reference" = gray),
+                       breaks = c("Observed PGS", "Rematched reference"),
+                       guide = guide_legend(nrow = 1, override.aes = list(linetype = c(1, 2)))) +
+    scale_year() + labs(x = "Year", y = "PGS change from 2015", color = NULL) +
+    theme(legend.margin = margin(t = -1))
+  trend_draws <- rbind(data.frame(slope = slopes(original_matrix), panel = "Original"),
+                       data.frame(slope = slopes(tight_matrix), panel = "Rematched"))
+  trend_draws$panel <- factor(trend_draws$panel, c("Original", "Rematched"))
+  trend_plot <- ggplot(trend_draws, aes(slope)) +
+    geom_histogram(binwidth = .005, boundary = 0, fill = gray, color = "white", linewidth = .22) +
+    geom_vline(xintercept = focal_slope, color = blue, linewidth = .8) +
+    facet_grid(panel ~ .) +
+    labs(x = "Combined PGS slope per year",
+         y = "Matched panels") +
+    theme(strip.text.y = element_text(angle = 0), strip.placement = "outside")
+
+  drift_base <- subset(drift, metric == "PGS_annual_slope" & mode == "base")
+  stopifnot(nrow(drift_base) == 28, all(drift_base$reps == 6000))
+  schedules <- c(short = "Short", intermediate = "Intermediate",
+                 observed_adult_age_mix = "Adult age mix", long = "Long")
+  schedule_shapes <- c(Short = 16, Intermediate = 17, "Adult age mix" = 15, Long = 18)
+  apply_schedule <- function(d) {
+    d$age <- factor(schedules[d$schedule], unname(schedules))
+    d$x <- d$target_Ne * exp((as.numeric(d$age) - 2.5) * .12)
+    d
+  }
+  size_axis <- function() scale_x_log10(breaks = c(25, 50, 100, 250, 500, 1000, 2000),
+                                        labels = c("25", "50", "100", "250", "500", "1k", "2k"))
+  drift_base <- apply_schedule(drift_base)
+  drift_plot <- ggplot(drift_base, aes(x, null_mean, shape = age)) +
+    zero_line() +
+    geom_hline(yintercept = drift_base$observed[1], colour = blue, linewidth = .7) +
+    geom_linerange(aes(ymin = null_lo, ymax = null_hi), linewidth = .65, color = gray) +
+    geom_point(size = 1.5) + size_axis() +
+    scale_shape_manual(values = schedule_shapes, guide = "none") +
+    labs(x = expression("Target effective population size ("*italic(N)[e]*")"),
+         y = "Autosomal score slope per year")
+  benchmark <- apply_schedule(subset(benchmark, pre_2015_burnin_years == 12))
+  stopifnot(nrow(background) == 1, nrow(benchmark) == 28)
+  benchmark_plot <- ggplot(benchmark, aes(x, simulated_background_F, shape = age)) +
+    geom_hline(yintercept = c(background$F_lo, background$F_hi), color = gray,
+               linewidth = .45, linetype = "dotted") +
+    geom_hline(yintercept = background$F_corrected, color = ink, linewidth = .5,
+               linetype = 2) +
+    geom_point(size = 1.8) +
+    size_axis() + scale_y_log10(labels = scales::label_number(accuracy = .0001)) +
+    scale_shape_manual(values = schedule_shapes, guide = "none") +
+    labs(x = expression("Target effective population size ("*italic(N)[e]*")"),
+         y = "2015\u20132023 temporal divergence")
+  schedule_key <- ggplot(data.frame(age = factor(unname(schedules), unname(schedules)), x = 1:4),
+                         aes(x, 1, shape = age)) +
+    geom_point(size = 2) + scale_shape_manual(values = schedule_shapes) +
+    theme_void(base_size = 10, base_family = figure_font) +
+    theme(legend.position = "bottom", legend.margin = margin(0),
+          legend.title = element_blank(), legend.text = element_text(size = 9))
+  cowplot::set_null_device(cowplot::agg_null_device)
+  key <- cowplot::get_legend(schedule_key)
+  figure_one <- (map_plot | diagram_plot) / patchwork::free(counts_plot, type = "label", side = "r")
+  save_figure(figure_one + plot_layout(heights = c(1.06, .91)),
+              "Figure_1_study_system_and_snow", 7.25, 5.95)
+
+  intervals <- subset(winter, panel_design == rematched & grepl("^signed_interval", metric))
+  intervals$Year <- as.integer(sub("signed_interval_ending_", "", intervals$metric))
+  intervals$snow <- ifelse(intervals$Year %in% snowy, "Snowiest winters", "Other winters")
+  stopifnot(nrow(intervals) == 8, all(abs(diff(focal$focal_mean) - intervals$observed) < 1e-7))
+  contrast <- subset(winter, panel_design == rematched & metric == "signed_snowiest_minus_other")
+  winter_means <- aggregate(observed ~ snow, data = intervals, FUN = mean)
+  winter_means$snow <- factor(winter_means$snow, c("Other winters", "Snowiest winters"),
+                              c("Other winters (5)", "Snowiest winters (3)"))
+  stopifnot(abs(diff(winter_means$observed) - contrast$observed) < 1e-7)
+
+  change_scale <- function() {
+    scale_x_continuous(breaks = c(-.4, 0, .4, .8), limits = c(-.53, .84),
+                       expand = expansion(mult = 0))
+  }
+  means_plot <- ggplot(winter_means, aes(observed, snow)) +
+    geom_vline(xintercept = 0, linewidth = .4, color = zero, linetype = 2) +
+    geom_segment(aes(x = 0, xend = observed, yend = snow), linewidth = .75, color = blue) +
+    geom_point(color = blue, size = 2.5) +
+    geom_text(aes(label = sprintf("%+.4f", observed), hjust = ifelse(observed < 0, 1.15, -.15)),
+              color = ink, vjust = .35, family = figure_font, size = 9, size.unit = "pt") +
+    change_scale() +
+    labs(x = "Mean signed PGS change", y = NULL) +
+    theme(axis.line.y = element_blank(), axis.ticks.y = element_blank())
+
+  groups <- subset(read_table("23_sex_aware_all_interval_neutral_tests.csv"),
+                   chromosome_class == "Combined" & !equal_sex)
+  heat_order <- c("adult_low", "adult_high", "high_nestling")
+  heat <- groups
+  heat$row <- match(heat$analysis_group, heat_order)
+  heat$label <- paste0(ifelse(abs(heat$delta_pgs) < .005, "0.00", sprintf("%+.2f", heat$delta_pgs)),
+                       ifelse(heat$p < .05, "*", ""))
+  heat_years <- data.frame(year = 2016:2023)
+  heat_range <- max(abs(heat$delta_pgs))
+  stopifnot(nrow(heat) == 24, all(heat$n_panels == 950), !anyNA(heat$row))
+  heat_plot <- ggplot(heat, aes(end, row)) +
+    geom_rect(data = highlights, aes(xmin = year - .49, xmax = year + .49),
+              ymin = .02, ymax = 3.48, inherit.aes = FALSE, fill = snow_yellow) +
+    geom_tile(aes(fill = delta_pgs), width = .87, height = .83) +
+    geom_text(aes(label = label), color = ink, family = figure_font, size = 9, size.unit = "pt") +
+    geom_text(data = heat_years, aes(x = year, y = .27, label = year),
+              inherit.aes = FALSE, color = ink, family = figure_font, size = 9, size.unit = "pt") +
+    scale_x_continuous(breaks = NULL, expand = expansion(add = .58)) +
+    scale_y_continuous(breaks = 1:3, labels = full_group[heat_order],
+                       limits = c(.02, 3.52), expand = expansion(mult = 0)) +
+    scale_fill_gradient2(low = red, mid = "white", high = blue, midpoint = 0,
+                         limits = heat_range * c(-1, 1)) +
+    guides(fill = guide_colorbar(title = "Change in combined PGS", title.position = "top",
+                                 barwidth = grid::unit(35, "mm"), barheight = grid::unit(3, "mm"))) +
+    labs(x = "Winter ending in", y = NULL) +
+    theme(axis.line = element_blank(), axis.ticks = element_blank(),
+          axis.title.x = element_text(margin = margin(t = 3)),
+          legend.position = "top", legend.margin = margin(t = 0, b = 3))
+
+  selection <- subset(read_table("42_pooled_selection_vs_neutral.csv"), generation_years == 2)
+  selection_order <- c("adult_low", "adult_high", "high_nestling")
+  selection_labels <- c(adult_low = "Low-elevation\nadults", adult_high = "High-elevation\nadults",
+                        high_nestling = "High-elevation\nnestlings")
+  selection_colors <- setNames(unname(group_colors[group_labels[selection_order]]), selection_order)
+  selection$group <- factor(selection$analysis_group, selection_order)
+  selection$p_label <- paste("P =", formatC(selection$p_two_centered, digits = 3, format = "g"))
+  selection$p_y <- pmax(selection$observed, selection$neutral_upper) + .012
+  stopifnot(nrow(selection) == 3, !anyNA(selection$group), all(selection$n_panels == 950))
+  pooled_selection <- ggplot(selection, aes(group, observed)) +
+    zero_line() +
+    geom_errorbar(aes(ymin = neutral_lower, ymax = neutral_upper), width = .14,
+                  color = gray, linewidth = .7) +
+    geom_point(aes(y = neutral_mean), shape = 21, fill = "white", color = gray,
+               stroke = .55, size = 2.15) +
+    geom_point(aes(color = group), size = 2.8) +
+    geom_text(aes(y = p_y, label = p_label), color = ink, family = figure_font,
+              size = 9, size.unit = "pt") +
+    scale_x_discrete(labels = c(adult_low = "Low\nadults", adult_high = "High\nadults",
+                                high_nestling = "High\nnestlings")) +
+    scale_color_manual(values = selection_colors, guide = "none") +
+    scale_y_continuous(breaks = seq(-.05, .10, by = .05), expand = expansion(mult = c(.08, .10))) +
+    labs(x = NULL, y = "Pooled effective selection coefficient\n(per two-year generation)") +
+    theme(axis.ticks.x = element_blank())
+
+  snp_selection <- subset(read_table("43_all82_selection_estimates_CI.csv"),
+                          generation_years == 2 & analysis_group %in% c("adult_high", "high_nestling"))
+  snp_selection$group <- factor(snp_selection$analysis_group, c("adult_high", "high_nestling"))
+  stopifnot(all(table(snp_selection$group) == 82), !anyNA(snp_selection$s),
+            all(snp_selection$scope == "full_source_qualified_cohort"))
+  snp_selection_plot <- ggplot(snp_selection, aes(s, group)) +
+    geom_vline(xintercept = 0, linewidth = .35, color = zero, linetype = 2) +
+    geom_boxplot(orientation = "y", width = .36, outlier.shape = NA,
+                 fill = "white", color = gray, linewidth = .5) +
+    geom_point(aes(color = group), position = position_jitter(width = 0, height = .11, seed = 42),
+               alpha = .6, size = 1.4) +
+    stat_summary(fun = mean, geom = "point", orientation = "y",
+                 shape = 18, size = 2.4, color = ink) +
+    scale_color_manual(values = selection_colors, guide = "none") +
+    scale_y_discrete(labels = selection_labels, expand = expansion(add = .52)) +
+    labs(x = "SNP-specific effective selection coefficient\n(per two-year generation)", y = NULL) +
+    theme(axis.ticks.y = element_blank())
+
+  figure_two <- (patchwork::free(trajectory, type = "label", side = "l") | trend_plot) / (pooled_selection | snp_selection_plot)
+  save_figure(figure_two + plot_layout(heights = c(1.1, 1)),
+              "Figure_2_nestling_PGS_trend_and_selection", 7.25, 6.6)
+
+  figure_three <- (heat_plot / means_plot) + plot_layout(heights = c(1.22, .78))
+  save_figure(figure_three, "Figure_3_winter_PGS_shifts", 7.25, 4.7)
+
+  #Supplemental panels retain model-specific intervals on their original inferential scale
+  range_plot <- function(d, label, center, lower, upper, xlab, ref = 0) {
+    d$label <- factor(d[[label]], rev(unique(d[[label]])))
+    if (!"interval_kind" %in% names(d)) d$interval_kind <- "solid"
+    if (!"point_color" %in% names(d)) d$point_color <- ink
+    ggplot(d, aes(x = .data[[center]], y = label)) +
+      geom_vline(xintercept = ref, linetype = 2, color = zero, linewidth = .38) +
+      geom_linerange(aes(xmin = .data[[lower]], xmax = .data[[upper]], linetype = interval_kind),
+                     orientation = "y", color = gray, linewidth = .85) +
+      geom_point(aes(color = point_color), size = 2.15) +
+      scale_color_identity() +
+      scale_linetype_identity() +
+      labs(x = xlab, y = NULL) +
+      theme(axis.line.y = element_blank(), axis.ticks.y = element_blank())
+  }
+
+  wt <- subset(trends, score == "Combined" & grepl("weighted", design) &
+                 !grepl("unweighted", design) & group %in% c(names(full_group), "high_all_stages"))
+  wt$label <- c(full_group, high_all_stages = "High elevation, both stages")[wt$group]
+  wt <- wt[match(c("high_all_stages", "high_nestling", "adult_high", "adult_low"), wt$group), ]
+  groups$snow <- ifelse(groups$end %in% snowy, "Snowiest winters", "Other winters")
+  groups$label <- factor(full_group[groups$analysis_group], unname(full_group[c("high_nestling","adult_high","adult_low")]))
+  interval_supp <- ggplot(groups, aes(end, delta_pgs)) +
+    zero_line() +
+    geom_linerange(aes(ymin = neutral_lower, ymax = neutral_upper), color = gray, linewidth = .8) +
+    geom_point(aes(color = label, shape = snow), size = 1.9) +
+    scale_color_manual(values = setNames(group_colors[group_labels], full_group[names(group_labels)]), guide = "none") +
+    scale_shape_manual(values = c("Snowiest winters" = 17, "Other winters" = 16), guide = "none") +
+    facet_wrap(~label, nrow = 1) + scale_year(2016:2023) +
+    labs(x = "Winter ending in",
+         y = "Change in combined PGS") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  wt$point_color <- unname(group_colors[group_labels[wt$group]])
+  wt$point_color[wt$group == "high_all_stages"] <- ink
+  weighted_plot <- range_plot(wt, "label", "observed", "null_lo", "null_hi",
+                              "Combined PGS slope per year")
+  absolute <- subset(winter, metric %in% c("signed_snowiest_minus_other", "absolute_snowiest_minus_other"))
+  absolute$label <- paste(ifelse(absolute$metric == "signed_snowiest_minus_other", "Signed", "Absolute"),
+                          ifelse(absolute$panel_design == rematched, "rematched", "original"), sep = ", ")
+  absolute$point_color <- blue
+  absolute_plot <- range_plot(absolute, "label", "observed", "null_lo", "null_hi",
+                              "Difference in mean PGS change")
+  save_figure((weighted_plot | absolute_plot) / interval_supp,
+              "Figure_S1_temporal_and_winter_sensitivities", 7.25, 5.2)
+
+  stress <- subset(drift, metric == "PGS_annual_slope" & schedule == "intermediate" &
+                     target_Ne %in% c(100, 1000))
+
+  stress_labels <- c(base = "Base", half_effective_sample = "Half effective sample",
+                     snowy_breeder_bottleneck = "Snowy-winter breeder reduction",
+                     extra_founder_age_variation = "Founder age variation",
+                     broad_breeder_pool = "Broader breeding pool")
+  stress$label <- ifelse(stress$mode %in% names(stress_labels), stress_labels[stress$mode],
+                         gsub("_", " ", stress$mode))
+  stress$size <- factor(stress$target_Ne, c(100,1000), c("Target Ne = 100", "Target Ne = 1,000"))
+  stress_plot <- range_plot(stress, "label", "null_mean", "null_lo", "null_hi",
+                            "Autosomal score slope per year") +
+    geom_vline(xintercept = unique(stress$observed), color = blue, linewidth = .7) +
+    facet_wrap(~size, nrow = 1)
+  drift_supp <- (patchwork::free(drift_plot, side = "l") | benchmark_plot) /
+    wrap_elements(full = key, ignore_tag = TRUE) / stress_plot
+  save_figure(drift_supp + plot_layout(heights = c(1, .13, .88)),
+              "Figure_S2_age_structured_drift_sensitivities", 7.25, 5.8)
+
+  snow_models <- read_update(drift_folder, "April1_snow_depth_models.csv")
+
+  continuous <- subset(snow_models, scope %in% c("full_cohort", "capture_original") &
+                         score %in% c("Autosomal", "Combined"))
+  if (!any(continuous$scope != "full_cohort")) {
+    original_scope <- unique(snow_models$scope[grepl("original", snow_models$scope)])
+    stopifnot(length(original_scope) == 1)
+    continuous <- subset(snow_models, scope %in% c("full_cohort", original_scope) &
+                           score %in% c("Autosomal", "Combined"))
+  }
+  continuous <- subset(continuous, group != "high_nestling" | scope != "full_cohort")
+  continuous$label <- paste(full_group[continuous$group],
+                            ifelse(continuous$scope == "full_cohort", "full", "capture"), sep = ", ")
+  continuous$kind <- factor(continuous$kind, c("annual", "interval"),
+                            c("Annual means", "Adjacent-year changes"))
+  continuous$score <- factor(score_labels[continuous$score], c("Autosomal", "Combined"))
+  stopifnot(nrow(continuous) == 20)
+  continuous$slope_per_meter <- continuous$slope_per_inch / meters_per_inch
+  continuous[c("lower", "upper")] <-
+    continuous[c("lower", "upper")] / meters_per_inch
+  continuous$point_color <- unname(group_colors[group_labels[continuous$group]])
+  continuous_plot <- range_plot(continuous, "label", "slope_per_meter", "lower", "upper",
+                                "PGS coefficient per meter") +
+    facet_grid(kind ~ score)
+  save_figure(wrap_plots(continuous_plot), "Figure_S3_continuous_snow_depth", 7.25, 4.4)
+
+  bg_fst <- read_update(elev_folder, "adult_background_fst.csv")
+  bg_fst <- bg_fst[!grepl("[0-9]{4}", bg_fst$scope), ]
+
+  focal_fst <- read_update(elev_folder, "adult_focal_fst_matched.csv")
+  fst <- data.frame(label = c("Memory SNPs", "Background, LD-pruned", "Background, all QC",
+                              "Background, relatives pruned"),
+                    value = c(focal_fst$observed, bg_fst$FST[1:3]),
+                    lo = c(focal_fst$null_lo, bg_fst$lower[1:3]),
+                    hi = c(focal_fst$null_hi, bg_fst$upper[1:3]),
+                    interval_kind = c("dashed", rep("solid", 3)))
+  stopifnot(!anyNA(fst), bg_fst$markers[1] == "LD_pruned_background",
+            bg_fst$markers[2] == "all_QC_background", grepl("prun", bg_fst$scope[3]))
+  fst_plot <- range_plot(fst, "label", "value", "lo", "hi",
+                         expression("Hudson "*italic(F)[ST])) +
+    scale_x_continuous(breaks = c(0, .001, .002),
+                       labels = scales::label_number(accuracy = .0001))
+  elevation <- subset(read_table("50_elevation_background_PC_relationship_sensitivities.csv"),
+                      subset == "capture_all")
+  elevation$label <- score_labels[elevation$chromosome_class]
+  elevation_plot <- range_plot(elevation, "label", "estimate_L_minus_H", "lower", "upper",
+                               "Normalized PGS, low minus high")
+  enrichment <- read_table("41_differentiation_enrichment_complete_panels.csv")
+  enrichment_draws <- subset(read_table("40_differentiated_SNP_counts_by_complete_panel.csv"),
+                             role == "neutral")
+  stopifnot(nrow(enrichment_draws) == enrichment$n_panels)
+  enrichment_plot <- ggplot(enrichment_draws, aes(n_sig)) +
+    geom_histogram(binwidth = 1, center = 0, fill = gray, color = "white", linewidth = .22) +
+    geom_vline(xintercept = enrichment$observed_n_sig, color = ink, linewidth = .8) +
+    labs(x = "Number of SNPs passing the elevation screen", y = "Matched panels")
+  save_figure((fst_plot | elevation_plot) / enrichment_plot,
+              "Figure_S4_adult_elevation", 7.25, 5.05)
+
+  turnover <- subset(read_update(winter_folder, "adult_turnover_matched_results.csv"),
+                     group == "adult_high" & metric %in% c("total_change", "entry_component", "exit_component"))
+  turnover_names <- c(total_change = "Net adult change", entry_component = "Entry contribution",
+                      exit_component = "Exit contribution")
+  turnover$label <- turnover_names[turnover$metric]
+  turnover$point_color <- red
+  turnover_plot <- range_plot(turnover, "label", "observed", "null_lo", "null_hi",
+                              "Combined PGS units")
+  d2019 <- subset(read_table("25_sex_aware_2019_life_stage_contrast.csv"), !equal_sex)
+  d2019$label <- score_labels[d2019$chromosome_class]
+  d2019$point_color <- blue
+  stage_plot <- range_plot(d2019, "label", "contrast", "neutral_lower", "neutral_upper",
+                           "Nestling change minus adult change")
+  exit <- read_update(winter_folder, "adult_exit_adjusted_results.csv")
+  exit$label <- unname(full_group[exit$group])
+  exit$point_color <- unname(group_colors[group_labels[exit$group]])
+  exit_plot <- range_plot(exit, "label", "observed", "null_lo", "null_hi",
+
+                          "Combined PGS difference adjusted for age and sex")
+  save_figure((turnover_plot | stage_plot) / exit_plot,
+              "Figure_S5_2019_life_stage_and_turnover", 7.25, 5)
+
+  surv <- subset(read_table("27_reencounter_GLMM_comparisons.csv"), version == "strict_Z_imputed")
+  surv$label <- score_labels[surv$chromosome_class]
+  selection$label <- unname(full_group[selection$analysis_group])
+  surv_plot <- range_plot(surv, "label", "OR", "lower_OR", "upper_OR",
+                          "Odds ratio per PGS SD", ref = 1)
+  selection$point_color <- unname(group_colors[group_labels[selection$analysis_group]])
+  selection_plot <- range_plot(selection, "label", "observed", "neutral_lower", "neutral_upper",
+                               "Effective selection coefficient")
+  save_figure(surv_plot | selection_plot, "Figure_S6_reencounter_and_allele_trajectories", 7.25, 2.9)
+
+  parent <- read_update("parentage", "family_transmission_tests.csv")
+  parent <- subset(parent, rule == "compatible_only" & weighting == "child")
+  parent$label <- score_labels[parent$score]
+  parent$origin <- factor(parent$origin, c("published", "inferred"),
+                          c("Published parentage", "Provisional parentage"))
+  stopifnot(nrow(parent) == 6, all(!is.na(parent$label)))
+  parent_plot <- range_plot(parent, "label", "mean_residual", "bootstrap_lo", "bootstrap_hi",
+
+                            "Observed minus expected normalized PGS") +
+    facet_wrap(~origin, nrow = 1) +
+    geom_text(aes(x = bootstrap_hi, label = paste0("n = ", n_children)),
+              family = figure_font, size = 9, size.unit = "pt", hjust = -.27, color = ink) +
+    scale_x_continuous(expand = expansion(mult = c(.06, .35)))
+  save_figure(wrap_plots(parent_plot), "Figure_S7_parent_offspring_transmission", 7.25, 2.8)
+})
+```
+
+Figure 4 shows the normalized adult scores, the fitted elevation contrasts with individual-clustered confidence intervals, and the ranked locus-level allele frequency differences. The SNP colors indicate which loci passed the false discovery rate threshold in the elevation regression ([Zeileis et al., 2020](https://doi.org/10.18637/jss.v095.i01) and [Benjamini and Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)).
+
+```{r adult-elevation-figure}
+# Plot both adult PGS comparisons and label the largest locus-level shifts at high and low elevation.
+local({
+  root <- "results"
+  out <- "results/figures/Figure_4_adult_elevation.png"
+  suppressPackageStartupMessages({
+    library(ggplot2)
+    library(patchwork)
+  })
+  ink <- "#24292E"
+  pink <- "#CC6677"
+  green <- "#117733"
+  gray <- "#AAAAAA"
+  font <- "Arial"
+  theme_set(theme_classic(base_family = font, base_size = 10) +
+    theme(axis.title = element_text(size = 10, color = ink),
+          axis.text = element_text(size = 9, color = ink),
+          plot.tag = element_text(size = 12, face = "bold", color = ink),
+          legend.position = "bottom", legend.title = element_blank(),
+          legend.text = element_text(size = 9)))
+  read_run <- function(name) read.csv(file.path(root, name), check.names = FALSE)
+  scores <- subset(read_run("core/tables/13_individual_year_scores.csv"),
+                   version == "strict_Z_imputed" & chromosome_class == "Combined" &
+                     analysis_group %in% c("adult_high", "adult_low") & eligible == "True" &
+                     is.finite(pgs_weight_normalized))
+  scores$site <- factor(scores$Elevation, levels = c("H", "L"),
+                        labels = c("High elevation", "Low elevation"))
+  stopifnot(nrow(scores) == 1765, length(unique(scores$genotype_id)) == 698)
+  panel_a <- ggplot(scores, aes(site, pgs_weight_normalized)) +
+    geom_point(aes(color = site), position = position_jitter(width = .13, height = 0, seed = 4),
+               alpha = .20, size = .85, show.legend = FALSE) +
+    stat_summary(geom = "point", fun = mean, size = 2.35, color = ink) +
+    scale_color_manual(values = c(pink, green)) +
+    labs(x = NULL, y = "Normalized combined PGS")
+  coefs <- subset(read_run("core/tables/22_elevation_model_comparisons.csv"),
+                  analysis == "adult_elevation_ID_clustered" &
+                    version == "strict_Z_imputed" & term == "ElevationL")
+  coefs$score <- factor(coefs$chromosome_class, c("Autosomal", "ChrZ", "Combined"),
+                        labels = c("Autosomal", "Z-linked", "Combined"))
+  stopifnot(nrow(coefs) == 3, abs(coefs$estimate[coefs$score == "Combined"] + .001296985) < 1e-8)
+  panel_b <- ggplot(coefs, aes(-estimate, score)) +
+    geom_vline(xintercept = 0, color = gray, linewidth = .4) +
+    geom_errorbar(aes(xmin = -upper, xmax = -lower), orientation = "y", width = .18,
+                  linewidth = .5, color = ink) +
+    geom_point(size = 2.3, color = ink) +
+    labs(x = "High minus low normalized PGS", y = NULL)
+  loci <- subset(read_run("snp_frequency/snp_level_results.csv"), test == "elevation" &
+                   scope == "capture" & reference == "original")
+  loci <- loci[order(loci$effect, loci$snp), ]
+  loci$rank <- seq_len(nrow(loci))
+  loci$effect_pp <- 100 * loci$effect
+  loci$group <- ifelse(loci$ols_q >= .05, "Other",
+                      ifelse(loci$effect > 0, "Positive", "Negative"))
+  significant <- subset(loci, ols_q < .05)
+  stopifnot(nrow(loci) == 89, nrow(significant) == 37, sum(significant$effect > 0) == 17)
+  labels <- significant[c(1, nrow(significant)), ]
+  labels$gene <- toupper(labels$gene_annotation)
+  stopifnot(identical(labels$gene, c("CNOT1", "LYPD1")))
+  panel_c <- ggplot(loci, aes(rank, effect_pp, color = group)) +
+    geom_hline(yintercept = 0, color = "#767676", linewidth = .32) +
+    geom_segment(aes(xend = rank, y = 0, yend = effect_pp), linewidth = .44) +
+    geom_point(size = 1.75) +
+    geom_text(data = labels, aes(label = gene, y = effect_pp + c(-.42, 0), hjust = c(-.18, 1.18)),
+              color = ink, family = font, size = 3.15, show.legend = FALSE) +
+    scale_color_manual(values = c(Positive = pink, Negative = green, Other = gray),
+                      breaks = c("Positive", "Negative", "Other"),
+                      labels = c("Positive, q < 0.05", "Negative, q < 0.05", "q \u2265 0.05")) +
+    scale_x_continuous(breaks = c(1, 25, 50, 75, 89), expand = expansion(add = c(2.6, 3.8))) +
+    scale_y_continuous(expand = expansion(mult = c(.14, .15))) +
+    labs(x = "SNP rank by estimated effect",
+         y = "High minus low adult allele frequency\n(percentage points)")
+  figure <- (panel_a | panel_b) / panel_c +
+    plot_layout(heights = c(1, 1.03)) + plot_annotation(tag_levels = "A")
+  ggsave(out, figure, device = ragg::agg_png, width = 7.25, height = 5.55, dpi = 600, bg = "white")
+  ggsave("results/figures/Figure_4_adult_elevation.pdf", figure, device = cairo_pdf, width = 7.25, height = 5.55, bg = "white")
+})
+```
+
+```{r software}
+#Save the R session information with the analyses.
+local({
+  writeLines(capture.output(sessionInfo()), "results/R_session_info.txt")
+})
+```
+
